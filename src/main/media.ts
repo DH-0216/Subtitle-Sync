@@ -4,7 +4,7 @@
 import { app } from 'electron'
 import { join, dirname, resolve } from 'path'
 import * as fs from 'fs'
-import { spawn, ChildProcess, execSync } from 'child_process'
+import { spawn, ChildProcess, execFileSync } from 'child_process'
 import { formatHms, SrtCue } from './srtTools'
 
 export interface AudioTrackInfo {
@@ -510,7 +510,7 @@ export function killProcessTree(proc: ChildProcess | null | undefined): void {
   if (pid) {
     if (process.platform === 'win32') {
       try {
-        execSync(`taskkill /pid ${pid} /T /F`, { windowsHide: true, stdio: 'ignore' })
+        execFileSync('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
       } catch {}
     } else {
       try {

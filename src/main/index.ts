@@ -1,4 +1,4 @@
-import { app, shell, BrowserWindow, ipcMain, dialog, safeStorage, Menu, MenuItem, clipboard, Notification, net } from 'electron'
+import { app, shell, BrowserWindow, ipcMain, dialog, safeStorage, Menu, MenuItem, clipboard, Notification, net, session } from 'electron'
 import { join, basename } from 'path'
 import * as fs from 'fs'
 import { probeVideoFile, findBinary, getSubtitleSyncDetails } from './media'
@@ -66,17 +66,18 @@ let activeSyncEngine: SyncEngine | null = null
 const settingsDir = app.getPath('userData')
 const settingsFile = join(settingsDir, 'settings.json')
 
-function encryptSecret(plainText: string): string {
+function encryptSecret(plainText: string): string | null {
   if (!plainText || typeof plainText !== 'string') return ''
   try {
     if (safeStorage.isEncryptionAvailable()) {
       const encrypted = safeStorage.encryptString(plainText)
       return encrypted.toString('base64')
     }
+    console.warn('[SECURITY] OS DPAPI/keychain encryption unavailable; refusing to persist API key in plaintext.')
   } catch (err) {
     console.error('Failed to encrypt secret with DPAPI:', err)
   }
-  return plainText
+  return null
 }
 
 function decryptSecret(cipherText: string): string {
@@ -87,10 +88,10 @@ function decryptSecret(cipherText: string): string {
       return safeStorage.decryptString(buffer)
     }
   } catch (err) {
-    // If decryption fails (e.g. legacy plain text), fallback to raw
-    return cipherText
+    console.warn('[SECURITY] Failed to decrypt stored secret:', err)
+    return ''
   }
-  return cipherText
+  return ''
 }
 
 function loadSettings() {
@@ -133,8 +134,11 @@ function saveSettings(settings: any) {
 
     // Encrypt sensitive API key using OS DPAPI before writing to disk
     if (toSave.aiApiKey) {
-      toSave.aiApiKeyEncrypted = encryptSecret(toSave.aiApiKey)
-      delete toSave.aiApiKey // Remove plain-text key from disk JSON
+      const encrypted = encryptSecret(toSave.aiApiKey)
+      if (encrypted !== null) {
+        toSave.aiApiKeyEncrypted = encrypted
+      }
+      delete toSave.aiApiKey // Never persist plain-text key to disk JSON
     }
 
     fs.writeFileSync(settingsFile, JSON.stringify(toSave, null, 2), 'utf-8')
@@ -162,7 +166,7 @@ function createWindow(): void {
     icon: fs.existsSync(iconPath) ? iconPath : undefined,
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
-      sandbox: false,
+      sandbox: true,
       contextIsolation: true
     }
   })
@@ -206,14 +210,46 @@ function createWindow(): void {
     mainWindow?.show()
   })
 
+  const isAllowedExternalUrl = (rawUrl: string): boolean => {
+    try {
+      const parsed = new URL(rawUrl)
+      return parsed.protocol === 'https:' || parsed.protocol === 'http:'
+    } catch {
+      return false
+    }
+  }
+
   mainWindow.webContents.setWindowOpenHandler((details) => {
-    shell.openExternal(details.url)
+    if (isAllowedExternalUrl(details.url)) {
+      shell.openExternal(details.url)
+    }
     return { action: 'deny' }
+  })
+
+  mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
+    const devUrl = process.env['ELECTRON_RENDERER_URL']
+    if (devUrl && targetUrl.startsWith(devUrl)) {
+      return
+    }
+    if (targetUrl.startsWith('file://')) {
+      return
+    }
+    event.preventDefault()
   })
 
   if (process.env['ELECTRON_RENDERER_URL']) {
     mainWindow.loadURL(process.env['ELECTRON_RENDERER_URL'])
   } else {
+    session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+      callback({
+        responseHeaders: {
+          ...details.responseHeaders,
+          'Content-Security-Policy': [
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https://api.openai.com https://generativelanguage.googleapis.com https://api.github.com; object-src 'none'; base-uri 'self'"
+          ]
+        }
+      })
+    })
     mainWindow.loadFile(join(__dirname, '../renderer/index.html'))
   }
 }
@@ -518,10 +554,13 @@ app.whenReady().then(() => {
   })
 
   ipcMain.handle('shell:openExternal', async (_event, url: string) => {
-    if (url && (url.startsWith('https://') || url.startsWith('http://'))) {
-      shell.openExternal(url)
-      return true
-    }
+    try {
+      const parsed = new URL(url)
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        shell.openExternal(url)
+        return true
+      }
+    } catch {}
     return false
   })
 
@@ -575,8 +614,10 @@ app.whenReady().then(() => {
   ) => Promise<{ success: boolean; models: Array<{ id: string; name: string; description?: string }>; error?: string }>
 
   const fetchGeminiModels: ModelFetcher = async (cleanKey) => {
-    const url = getGeminiVerifyUrl(cleanKey)
-    const res = await fetch(url)
+    const url = getGeminiVerifyUrl()
+    const res = await fetch(url, {
+      headers: { 'x-goog-api-key': cleanKey }
+    })
     if (!res.ok) {
       const errJson = await res.json().catch(() => null)
       const errMsg = errJson?.error?.message || `HTTP ${res.status}`

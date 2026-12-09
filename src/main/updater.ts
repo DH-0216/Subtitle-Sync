@@ -1,5 +1,4 @@
 import * as https from 'https'
-import * as http from 'http'
 import * as fs from 'fs'
 import * as crypto from 'crypto'
 import { join } from 'path'
@@ -44,13 +43,13 @@ app.on('before-quit', () => {
 
   if (downloadedInstallerPath && fs.existsSync(downloadedInstallerPath)) {
     try {
-      const updateBat = join(app.getPath('temp'), 'launch-setup.bat')
+      const updateBat = join(getPrivateUpdateDir(), 'launch-setup.bat')
       const pid = process.pid
       const batContent = [
         '@echo off',
         'setlocal EnableDelayedExpansion',
-        `set "APP_PID=${pid}"`,
-        `set "INSTALLER=${downloadedInstallerPath}"`,
+        'set "APP_PID=%~1"',
+        'set "INSTALLER=%~2"',
         'set /a wait_count=0',
         ':wait_process',
         'tasklist /fi "PID eq %APP_PID%" 2>nul | findstr "%APP_PID%" >nul',
@@ -64,7 +63,7 @@ app.on('before-quit', () => {
       ].join('\r\n') + '\r\n'
 
       fs.writeFileSync(updateBat, batContent, 'utf-8')
-      const child = spawn('cmd.exe', ['/c', updateBat], {
+      const child = spawn('cmd.exe', ['/c', updateBat, String(pid), downloadedInstallerPath], {
         detached: true,
         stdio: 'ignore'
       })
@@ -112,7 +111,7 @@ interface ParsedLatestYml {
   sha512?: string
 }
 
-let activeRequest: http.ClientRequest | null = null
+let activeRequest: ReturnType<typeof https.get> | null = null
 let activeFileStream: fs.WriteStream | null = null
 let isDownloadCancelled = false
 
@@ -355,6 +354,25 @@ export async function checkForAppUpdate(): Promise<UpdateInfo> {
   }
 }
 
+function getPrivateUpdateDir(): string {
+  const dir = join(app.getPath('userData'), 'updates')
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true })
+  }
+  return dir
+}
+
+function isAllowedUpdateUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl)
+    if (parsed.protocol !== 'https:') return false
+    const host = parsed.hostname.toLowerCase()
+    return host === 'github.com' || host.endsWith('.githubusercontent.com')
+  } catch {
+    return false
+  }
+}
+
 /**
  * Direct HTTP installer download with streaming SHA-256 integrity verification
  */
@@ -363,15 +381,15 @@ function executeDirectDownload(
   onProgress: (progress: UpdateProgress) => void
 ): Promise<UpdateDownloadResult> {
   return new Promise((resolve, reject) => {
-    if (!downloadUrl) {
-      reject(new Error('Update download link is not ready yet. Please try again in a few moments.'))
+    if (!downloadUrl || !isAllowedUpdateUrl(downloadUrl)) {
+      reject(new Error('Invalid or untrusted update download URL.'))
       return
     }
     isDownloadCancelled = false
-    const tempDir = app.getPath('temp')
+    const updateDir = getPrivateUpdateDir()
     const fileName = isPortable() ? 'SubtitleSync-Portable-Update.exe' : 'SubtitleSync-Setup-Update.exe'
     const targetAssetFileName = isPortable() ? 'SubtitleSync-Portable.exe' : 'SubtitleSync-Setup.exe'
-    const targetFile = join(tempDir, fileName)
+    const targetFile = join(updateDir, fileName)
     const partFile = `${targetFile}.part`
 
     let downloadedBytes = 0
@@ -398,8 +416,12 @@ function executeDirectDownload(
         return
       }
 
-      const client = currentUrl.startsWith('https') ? https : http
-      const req = client.get(
+      if (!isAllowedUpdateUrl(currentUrl)) {
+        reject(new Error('Blocked redirect to untrusted or non-HTTPS update URL.'))
+        return
+      }
+
+      const req = https.get(
         currentUrl,
         {
           headers: {
@@ -477,29 +499,40 @@ function executeDirectDownload(
                   checksums.get(targetAssetFileName.toLowerCase()) ||
                   checksums.get(fileName.toLowerCase())
 
-                if (expectedHash) {
-                  if (calculatedHash !== expectedHash.toLowerCase()) {
-                    console.error(
-                      `[UPDATER] SHA-256 mismatch! Expected: ${expectedHash}, Got: ${calculatedHash}`
-                    )
-                    if (fs.existsSync(partFile)) {
-                      try {
-                        fs.unlinkSync(partFile)
-                      } catch {}
-                    }
-                    reject(
-                      new Error(
-                        'Integrity verification failed: The downloaded update does not match the official release checksum (corrupt download). Please try downloading again.'
-                      )
-                    )
-                    return
-                  }
-                  console.log(`[UPDATER] SHA-256 integrity verified successfully for ${targetAssetFileName}.`)
-                } else {
-                  console.warn(
-                    `[UPDATER] No official SHA-256 entry found for ${targetAssetFileName} in SHA256SUMS.txt. Proceeding.`
+                if (!expectedHash) {
+                  console.error(
+                    `[UPDATER] No official SHA-256 entry found for ${targetAssetFileName} in SHA256SUMS.txt. Aborting.`
                   )
+                  if (fs.existsSync(partFile)) {
+                    try {
+                      fs.unlinkSync(partFile)
+                    } catch {}
+                  }
+                  reject(
+                    new Error(
+                      'Integrity verification failed: Could not verify official SHA-256 checksum for this release.'
+                    )
+                  )
+                  return
                 }
+
+                if (calculatedHash !== expectedHash.toLowerCase()) {
+                  console.error(
+                    `[UPDATER] SHA-256 mismatch! Expected: ${expectedHash}, Got: ${calculatedHash}`
+                  )
+                  if (fs.existsSync(partFile)) {
+                    try {
+                      fs.unlinkSync(partFile)
+                    } catch {}
+                  }
+                  reject(
+                    new Error(
+                      'Integrity verification failed: The downloaded update does not match the official release checksum (corrupt download). Please try downloading again.'
+                    )
+                  )
+                  return
+                }
+                console.log(`[UPDATER] SHA-256 integrity verified successfully for ${targetAssetFileName}.`)
 
                 if (fs.existsSync(targetFile)) {
                   fs.unlinkSync(targetFile)
@@ -621,15 +654,15 @@ export function restartAndInstallApp(): void {
 
     if (downloadedInstallerPath && fs.existsSync(downloadedInstallerPath) && portableDir) {
       const targetPortablePath = join(portableDir, portableFile)
-      const updateBat = join(app.getPath('temp'), 'update-portable.bat')
+      const updateBat = join(getPrivateUpdateDir(), 'update-portable.bat')
 
       try {
         const batContent = [
           '@echo off',
           'setlocal EnableDelayedExpansion',
-          `set "APP_PID=${pid}"`,
-          `set "UPDATE_FILE=${downloadedInstallerPath}"`,
-          `set "TARGET_FILE=${targetPortablePath}"`,
+          'set "APP_PID=%~1"',
+          'set "UPDATE_FILE=%~2"',
+          'set "TARGET_FILE=%~3"',
           'set /a wait_count=0',
           ':wait_process',
           'tasklist /fi "PID eq %APP_PID%" 2>nul | findstr "%APP_PID%" >nul',
@@ -655,7 +688,7 @@ export function restartAndInstallApp(): void {
 
         fs.writeFileSync(updateBat, batContent, 'utf-8')
 
-        const child = spawn('cmd.exe', ['/c', updateBat], {
+        const child = spawn('cmd.exe', ['/c', updateBat, String(pid), downloadedInstallerPath, targetPortablePath], {
           detached: true,
           stdio: 'ignore'
         })
@@ -695,15 +728,15 @@ export function restartAndInstallApp(): void {
   // Executes silently with /S and automatically relaunches the application
   if (downloadedInstallerPath && fs.existsSync(downloadedInstallerPath)) {
     try {
-      const updateBat = join(app.getPath('temp'), 'launch-setup.bat')
+      const updateBat = join(getPrivateUpdateDir(), 'launch-setup.bat')
       const currentExe = process.execPath
 
       const batContent = [
         '@echo off',
         'setlocal EnableDelayedExpansion',
-        `set "APP_PID=${pid}"`,
-        `set "INSTALLER=${downloadedInstallerPath}"`,
-        `set "APP_EXE=${currentExe}"`,
+        'set "APP_PID=%~1"',
+        'set "INSTALLER=%~2"',
+        'set "APP_EXE=%~3"',
         'set /a wait_count=0',
         ':wait_process',
         'tasklist /fi "PID eq %APP_PID%" 2>nul | findstr "%APP_PID%" >nul',
@@ -724,7 +757,7 @@ export function restartAndInstallApp(): void {
 
       fs.writeFileSync(updateBat, batContent, 'utf-8')
 
-      const child = spawn('cmd.exe', ['/c', updateBat], {
+      const child = spawn('cmd.exe', ['/c', updateBat, String(pid), downloadedInstallerPath, currentExe], {
         detached: true,
         stdio: 'ignore'
       })
