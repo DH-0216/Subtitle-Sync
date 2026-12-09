@@ -24,7 +24,7 @@ import { ProgressBar } from '../components/common/ProgressBar'
 import { StepCard } from '../components/common/StepCard'
 import { WhisperModelSelector, LanguageSelector } from '../components/common'
 import { SyncMode } from '../components/Step3Sync'
-import { BatchOperationType, BatchItem, BatchSyncMode } from '../hooks/useBatchWorkflow'
+import { BatchOperationType, BatchItem, BatchSyncMode, BatchSyncReferenceMode } from '../hooks/useBatchWorkflow'
 import { cleanPathString } from '@shared/fileSanitizer'
 import { WhisperModelItem } from '../components/Step2Generate'
 import { useBatchWorkflow } from '../hooks/useBatchWorkflow'
@@ -41,6 +41,10 @@ export interface BatchViewProps {
   activeItemId?: string | null
   syncMode?: BatchSyncMode
   setSyncMode?: (mode: BatchSyncMode) => void
+  syncReferenceMode?: BatchSyncReferenceMode
+  setSyncReferenceMode?: (mode: BatchSyncReferenceMode) => void
+  skipIntroRecap?: boolean
+  setSkipIntroRecap?: (skip: boolean) => void
   whisperModelQuality?: string
   setWhisperModelQuality?: (quality: string) => void
   generateLanguage?: string
@@ -92,6 +96,10 @@ export const BatchView: React.FC<BatchViewProps> = (props) => {
   const activeItemId = props.activeItemId ?? workflow?.activeItemId ?? null
   const syncMode = props.syncMode ?? workflow?.syncMode ?? 'Best Match'
   const setSyncMode = props.setSyncMode ?? workflow?.setSyncMode ?? (() => {})
+  const syncReferenceMode = props.syncReferenceMode ?? workflow?.syncReferenceMode ?? 'audio'
+  const setSyncReferenceMode = props.setSyncReferenceMode ?? workflow?.setSyncReferenceMode ?? (() => {})
+  const skipIntroRecap = props.skipIntroRecap ?? workflow?.skipIntroRecap ?? false
+  const setSkipIntroRecap = props.setSkipIntroRecap ?? workflow?.setSkipIntroRecap ?? (() => {})
   const whisperModelQuality = props.whisperModelQuality ?? workflow?.whisperModelQuality ?? 'base'
   const setWhisperModelQuality = props.setWhisperModelQuality ?? workflow?.setWhisperModelQuality ?? (() => {})
   const generateLanguage = props.generateLanguage ?? workflow?.generateLanguage ?? 'original'
@@ -295,9 +303,33 @@ export const BatchView: React.FC<BatchViewProps> = (props) => {
                   ))}
                 </div>
                 <span className="text-app-text-muted text-[11px] hidden sm:inline">
-                  (Best Match: Automatically detects optimal engine per episode • Standard: 1-Pass fast • Smart: 4-Pass)
+                  (Best Match: Automatically detects optimal engine per episode)
                 </span>
               </div>
+
+              <div className="flex items-center gap-2">
+                <span className="font-semibold text-app-text text-xs shrink-0">Reference:</span>
+                <select
+                  disabled={isProcessing}
+                  value={syncReferenceMode}
+                  onChange={(e) => setSyncReferenceMode(e.target.value as BatchSyncReferenceMode)}
+                  className="bg-app-input border border-app-input-border text-app-text text-xs rounded-md px-2 py-1 focus:outline-hidden cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                >
+                  <option value="audio">Video Audio Track</option>
+                  <option value="embedded-sub">Embedded Subtitle (auto-fallback to audio)</option>
+                </select>
+              </div>
+
+              <label className="flex items-center gap-1.5 cursor-pointer select-none text-xs text-app-text font-medium">
+                <input
+                  type="checkbox"
+                  disabled={isProcessing}
+                  checked={skipIntroRecap}
+                  onChange={(e) => setSkipIntroRecap(e.target.checked)}
+                  className="w-3.5 h-3.5 rounded text-blue-600 focus:ring-0 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                />
+                <span>Skip intro recap (if detected)</span>
+              </label>
             </div>
           )}
 

@@ -156,8 +156,8 @@ export const Step3Sync: React.FC<Step3SyncProps> = ({
                 className="rounded border-app-card-border text-blue-600 focus:ring-blue-500 cursor-pointer"
               />
               <span>
-                Intro recap detected (Cues 1–{recommendation.recapInfo.cueCount}, ends {recommendation.recapInfo.endTimeStr}) —{' '}
-                <strong>Skip recap during sync</strong> (enable if your video has no recap)
+                Intro recap detected in subtitle (Cues 1–{recommendation.recapInfo.cueCount}, ends {recommendation.recapInfo.endTimeStr}) —{' '}
+                <strong>Check to remove</strong> if your video has no recap.
               </span>
             </label>
           )}
