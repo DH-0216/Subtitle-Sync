@@ -348,16 +348,52 @@ export class SyncEngine {
       extra.push('--sub-fps', String(options.subFps))
     }
 
-    const { code, score } = await this.runSinglePass(
-      options.video,
-      options.sub,
-      options.out,
-      extra,
-      (passPct) => {
-        const scaled = Math.min(98, Math.max(5, passPct))
-        this.onProgress(scaled, `Split Sync: Aligning cuts (${scaled}%)...`)
+    let currentPct = 5
+    let solveTimer: ReturnType<typeof setInterval> | null = null
+
+    let code = 1
+    let score: number | null = null
+    try {
+      const res = await this.runSinglePass(
+        options.video,
+        options.sub,
+        options.out,
+        extra,
+        (passPct) => {
+          // Scale ffsubsync pre-alignment (extraction/VAD) into 5-65% so solving cuts has room up to 97%
+          const vadScaled = Math.min(65, Math.max(5, Math.round(5 + (passPct / 100) * 60)))
+          if (vadScaled > currentPct) {
+            currentPct = vadScaled
+          }
+
+          if (passPct < 100) {
+            this.onProgress(currentPct, `Split Sync: Analyzing audio & speech (${currentPct}%)...`)
+          } else if (!solveTimer && !this.cancelled) {
+            this.onProgress(currentPct, `Split Sync: Aligning cuts (${currentPct}%)...`)
+            solveTimer = setInterval(() => {
+              if (this.cancelled) {
+                if (solveTimer) {
+                  clearInterval(solveTimer)
+                  solveTimer = null
+                }
+                return
+              }
+              if (currentPct < 97) {
+                currentPct = Math.min(97, currentPct + Math.max(1, Math.ceil((97 - currentPct) * 0.1)))
+                this.onProgress(currentPct, `Split Sync: Aligning cuts (${currentPct}%)...`)
+              }
+            }, 1500)
+          }
+        }
+      )
+      code = res.code
+      score = res.score
+    } finally {
+      if (solveTimer) {
+        clearInterval(solveTimer)
+        solveTimer = null
       }
-    )
+    }
 
     if (this.cancelled || code !== 0) {
       if (fs.existsSync(options.out)) {

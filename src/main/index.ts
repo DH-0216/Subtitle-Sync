@@ -1,4 +1,4 @@
-import { app, shell, BrowserWindow, ipcMain, dialog, safeStorage, Menu, MenuItem, clipboard, Notification } from 'electron'
+import { app, shell, BrowserWindow, ipcMain, dialog, safeStorage, Menu, MenuItem, clipboard, Notification, net } from 'electron'
 import { join, basename } from 'path'
 import * as fs from 'fs'
 import { probeVideoFile, findBinary, getSubtitleSyncDetails } from './media'
@@ -528,6 +528,29 @@ app.whenReady().then(() => {
   // IPC: Settings
   ipcMain.handle('settings:load', () => loadSettings())
   ipcMain.handle('settings:save', (_event, settings) => saveSettings(settings))
+
+  // IPC: Network Connectivity Check (verifies actual internet reachability beyond navigator.onLine)
+  ipcMain.handle('network:checkOnline', async () => {
+    const probe = async (url: string): Promise<void> => {
+      const res = await net.fetch(url, {
+        method: 'HEAD',
+        cache: 'no-store',
+        signal: AbortSignal.timeout(3000)
+      })
+      if (!res.ok && res.status !== 204) {
+        throw new Error(`HTTP ${res.status}`)
+      }
+    }
+    try {
+      await Promise.any([
+        probe('https://clients3.google.com/generate_204'),
+        probe('https://www.cloudflare.com/cdn-cgi/trace')
+      ])
+      return true
+    } catch {
+      return false
+    }
+  })
 
   // IPC: Window Material (Acrylic / Mica / None)
   ipcMain.handle('window:setBackgroundMaterial', (_event, material: 'acrylic' | 'mica' | 'none') => {

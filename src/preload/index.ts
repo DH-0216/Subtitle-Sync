@@ -41,6 +41,9 @@ const api = {
     setBackgroundMaterial: (material: 'acrylic' | 'mica' | 'none') =>
       ipcRenderer.invoke('window:setBackgroundMaterial', material)
   },
+  network: {
+    checkOnline: () => ipcRenderer.invoke('network:checkOnline')
+  },
   notification: {
     show: (title: string, body: string) => ipcRenderer.invoke('notification:show', { title, body })
   },

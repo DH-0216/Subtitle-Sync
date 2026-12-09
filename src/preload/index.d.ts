@@ -30,6 +30,9 @@ export interface IElectronAPI {
   window: {
     setBackgroundMaterial: (material: 'acrylic' | 'mica' | 'none') => Promise<boolean>
   }
+  network: {
+    checkOnline: () => Promise<boolean>
+  }
   notification: {
     show: (title: string, body: string) => Promise<boolean>
   }
