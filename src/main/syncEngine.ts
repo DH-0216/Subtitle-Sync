@@ -111,7 +111,7 @@ export class SyncEngine {
       let score: number | null = null
       let estimatedProgress = 10
 
-      proc.stdout?.on('data', (d) => {
+      const handleOutputChunk = (d: Buffer) => {
         if (this.cancelled) return
         const text = d.toString('utf-8')
         for (const line of text.split(/\r?\n/)) {
@@ -133,7 +133,7 @@ export class SyncEngine {
             if (lower.includes('extracting') || lower.includes('audio')) {
               estimatedProgress = Math.max(estimatedProgress, 20)
               onPassProgress?.(estimatedProgress)
-            } else if (lower.includes('speech') || lower.includes('vad')) {
+            } else if (lower.includes('speech') || lower.includes('vad') || lower.includes('detected encoding')) {
               estimatedProgress = Math.max(estimatedProgress, 45)
               onPassProgress?.(estimatedProgress)
             } else if (lower.includes('correlat') || lower.includes('fft') || lower.includes('matrix')) {
@@ -153,26 +153,10 @@ export class SyncEngine {
             onPassProgress?.(estimatedProgress)
           }
         }
-      })
+      }
 
-      proc.stderr?.on('data', (d) => {
-        if (this.cancelled) return
-        const text = d.toString('utf-8')
-        for (const line of text.split(/\r?\n/)) {
-          const trimmed = line.trim()
-          if (!trimmed) continue
-          this.onLog(trimmed)
-
-          const pctMatch = trimmed.match(PERCENT_REGEX)
-          if (pctMatch) {
-            const p = parseInt(pctMatch[1], 10)
-            if (p >= estimatedProgress && p <= 100) {
-              estimatedProgress = p
-              onPassProgress?.(estimatedProgress)
-            }
-          }
-        }
-      })
+      proc.stdout?.on('data', handleOutputChunk)
+      proc.stderr?.on('data', handleOutputChunk)
 
       proc.on('close', (code, signal) => {
         if (this.currentProc === proc) {
@@ -366,52 +350,33 @@ export class SyncEngine {
       extra.push('--sub-fps', String(options.subFps))
     }
 
-    let currentPct = 5
-    let solveTimer: ReturnType<typeof setInterval> | null = null
-
-    let code = 1
-    let score: number | null = null
-    try {
-      const res = await this.runSinglePass(
-        referenceInput,
-        options.sub,
-        options.out,
-        extra,
-        (passPct) => {
-          // Scale ffsubsync pre-alignment (extraction/VAD) into 5-65% so solving cuts has room up to 97%
-          const vadScaled = Math.min(65, Math.max(5, Math.round(5 + (passPct / 100) * 60)))
-          if (vadScaled > currentPct) {
-            currentPct = vadScaled
-          }
-
-          if (passPct < 100) {
-            this.onProgress(currentPct, `Split Sync: Analyzing audio & speech (${currentPct}%)...`)
-          } else if (!solveTimer && !this.cancelled) {
-            this.onProgress(currentPct, `Split Sync: Aligning cuts (${currentPct}%)...`)
-            solveTimer = setInterval(() => {
-              if (this.cancelled) {
-                if (solveTimer) {
-                  clearInterval(solveTimer)
-                  solveTimer = null
-                }
-                return
-              }
-              if (currentPct < 97) {
-                currentPct = Math.min(97, currentPct + Math.max(1, Math.ceil((97 - currentPct) * 0.1)))
-                this.onProgress(currentPct, `Split Sync: Aligning cuts (${currentPct}%)...`)
-              }
-            }, 1500)
-          }
+    const { code, score } = await this.runSinglePass(
+      referenceInput,
+      options.sub,
+      options.out,
+      extra,
+      (passPct) => {
+        if (options.referenceSubPath) {
+          const pct = Math.min(95, Math.max(5, passPct))
+          const label =
+            pct >= 95
+              ? `Split Sync: Finalizing output (${pct}%)...`
+              : pct >= 88
+              ? `Split Sync: Computing alignments (${pct}%)...`
+              : `Split Sync: Parsing subtitles (${pct}%)...`
+          this.onProgress(pct, label)
+          return
         }
-      )
-      code = res.code
-      score = res.score
-    } finally {
-      if (solveTimer) {
-        clearInterval(solveTimer)
-        solveTimer = null
+
+        // Scale ffsubsync audio/VAD tqdm progress (0-100%) into 5-80%; alignment solve stays at 85% until exit
+        if (passPct < 100) {
+          const vadScaled = Math.min(80, Math.max(5, Math.round(5 + (passPct / 100) * 75)))
+          this.onProgress(vadScaled, `Split Sync: Analyzing audio & speech (${vadScaled}%)...`)
+        } else {
+          this.onProgress(85, 'Split Sync: Computing piecewise alignments (85%)...')
+        }
       }
-    }
+    )
 
     if (this.cancelled || code !== 0) {
       if (fs.existsSync(options.out)) {
