@@ -109,6 +109,9 @@ export interface IElectronAPI {
       mode: 'Standard' | 'Smart' | 'Split sync'
       trackIndex?: number | null
       subFps?: number | null
+      referenceType?: 'audio' | 'embedded-sub' | 'external-sub'
+      referenceSubTrackIndex?: number | null
+      referenceSubPath?: string | null
     }) => Promise<{ success: boolean; cancelled?: boolean }>
     cancelSync: () => Promise<boolean>
     onEvent: (callback: (data: any) => void) => () => void

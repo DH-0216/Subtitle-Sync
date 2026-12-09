@@ -69,6 +69,9 @@ const api = {
       mode: 'Standard' | 'Smart' | 'Split sync'
       trackIndex?: number | null
       subFps?: number | null
+      referenceType?: 'audio' | 'embedded-sub' | 'external-sub'
+      referenceSubTrackIndex?: number | null
+      referenceSubPath?: string | null
     }) => ipcRenderer.invoke('engine:startSync', params),
     cancelSync: () => ipcRenderer.invoke('engine:cancelSync'),
     onEvent: (callback: (data: any) => void) => {

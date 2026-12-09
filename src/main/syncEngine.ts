@@ -16,6 +16,7 @@ export interface SyncOptions {
   mode: 'Standard' | 'Smart' | 'Split sync'
   trackIndex?: number | null
   subFps?: number | null
+  referenceSubPath?: string | null
 }
 
 export type LogCallback = (line: string) => void
@@ -205,11 +206,16 @@ export class SyncEngine {
    */
   public async runStandard(options: SyncOptions): Promise<{ success: boolean; score: number | null }> {
     this.currentOut = options.out
-    this.onStatus('Running Standard 1-pass synchronization...')
+    const referenceInput = options.referenceSubPath || options.video
+    this.onStatus(
+      options.referenceSubPath
+        ? 'Running Standard 1-pass synchronization (reference subtitle)...'
+        : 'Running Standard 1-pass synchronization...'
+    )
     this.onProgress(5, 'Initializing alignment engine...')
     const extra: string[] = []
 
-    if (options.trackIndex !== undefined && options.trackIndex !== null) {
+    if (!options.referenceSubPath && options.trackIndex !== undefined && options.trackIndex !== null) {
       extra.push('--reference-stream', `0:a:${options.trackIndex}`)
     }
     if (options.subFps) {
@@ -217,7 +223,7 @@ export class SyncEngine {
     }
 
     const { code, score } = await this.runSinglePass(
-      options.video,
+      referenceInput,
       options.sub,
       options.out,
       extra,
@@ -259,8 +265,9 @@ export class SyncEngine {
    */
   public async runSmart(options: SyncOptions): Promise<{ success: boolean; score: number | null }> {
     this.currentOut = options.out
+    const referenceInput = options.referenceSubPath || options.video
     const extraBase: string[] = []
-    if (options.trackIndex !== undefined && options.trackIndex !== null) {
+    if (!options.referenceSubPath && options.trackIndex !== undefined && options.trackIndex !== null) {
       extraBase.push('--reference-stream', `0:a:${options.trackIndex}`)
     }
     if (options.subFps) {
@@ -268,12 +275,18 @@ export class SyncEngine {
     }
 
     const tempDir = fs.mkdtempSync(join(os.tmpdir(), 'subsync_smart_'))
-    const passes = [
-      { name: 'Base search', flags: [] },
-      { name: 'Wide search (±15m)', flags: ['--max-offset-seconds', '900'] },
-      { name: 'Speed drift correction (--gss)', flags: ['--gss'] },
-      { name: 'Auditok speech detector', flags: ['--vad', 'auditok'] }
-    ]
+    const passes = options.referenceSubPath
+      ? [
+          { name: 'Base search', flags: [] },
+          { name: 'Wide search (±15m)', flags: ['--max-offset-seconds', '900'] },
+          { name: 'Speed drift correction (--gss)', flags: ['--gss'] }
+        ]
+      : [
+          { name: 'Base search', flags: [] },
+          { name: 'Wide search (±15m)', flags: ['--max-offset-seconds', '900'] },
+          { name: 'Speed drift correction (--gss)', flags: ['--gss'] },
+          { name: 'Auditok speech detector', flags: ['--vad', 'auditok'] }
+        ]
 
     let bestScore = -Infinity
     let bestFile: string | null = null
@@ -292,7 +305,7 @@ export class SyncEngine {
         const flags = [...extraBase, ...p.flags]
 
         const res = await this.runSinglePass(
-          options.video,
+          referenceInput,
           options.sub,
           passOut,
           flags,
@@ -336,12 +349,17 @@ export class SyncEngine {
    */
   public async runSplit(options: SyncOptions): Promise<{ success: boolean; score: number | null }> {
     this.currentOut = options.out
-    this.onStatus('Running Split Sync (piecewise cut alignment)...')
+    const referenceInput = options.referenceSubPath || options.video
+    this.onStatus(
+      options.referenceSubPath
+        ? 'Running Split Sync (reference subtitle piecewise alignment)...'
+        : 'Running Split Sync (piecewise cut alignment)...'
+    )
     this.onProgress(5, 'Initializing piecewise alignment engine...')
 
     const extra: string[] = ['--split-penalty', '7', '--max-offset-seconds', '900']
 
-    if (options.trackIndex !== undefined && options.trackIndex !== null) {
+    if (!options.referenceSubPath && options.trackIndex !== undefined && options.trackIndex !== null) {
       extra.push('--reference-stream', `0:a:${options.trackIndex}`)
     }
     if (options.subFps) {
@@ -355,7 +373,7 @@ export class SyncEngine {
     let score: number | null = null
     try {
       const res = await this.runSinglePass(
-        options.video,
+        referenceInput,
         options.sub,
         options.out,
         extra,

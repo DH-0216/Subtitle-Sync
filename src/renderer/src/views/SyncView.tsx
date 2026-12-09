@@ -138,6 +138,17 @@ export const SyncView: React.FC<SyncViewProps> = (props) => {
         onStartSync={onStartSync}
         onCancelSync={onCancelSync}
         onOpenFolder={onOpenFolder}
+        subtitleTracks={subtitleTracks}
+        referenceType={workflow?.referenceType}
+        setReferenceType={workflow?.setReferenceType}
+        referenceSubTrackIndex={workflow?.referenceSubTrackIndex}
+        setReferenceSubTrackIndex={workflow?.setReferenceSubTrackIndex}
+        referenceSubPath={workflow?.referenceSubPath}
+        onBrowseReferenceSub={workflow?.handleBrowseReferenceSub}
+        onClearReferenceSub={() => {
+          workflow?.setReferenceSubPath(null)
+          workflow?.setReferenceType('audio')
+        }}
       />
     </>
   )

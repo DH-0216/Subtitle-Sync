@@ -1,9 +1,11 @@
 import React from 'react'
-import { Zap, Search, Scissors, RefreshCw, Sparkles } from 'lucide-react'
+import { Zap, Search, Scissors, RefreshCw, Sparkles, Volume2, FileText, FolderOpen, X } from 'lucide-react'
 import { StepCard } from './common/StepCard'
 import { Step3ActionFooter } from './common/Step3ActionFooter'
+import { SubtitleTrack } from './Step1Video'
 
 export type SyncMode = 'Standard' | 'Smart' | 'Split sync'
+export type SyncReferenceType = 'audio' | 'embedded-sub' | 'external-sub'
 
 export interface RecommendationData {
   mode: SyncMode
@@ -27,6 +29,14 @@ interface Step3SyncProps {
   onStartSync: () => void
   onCancelSync: () => void
   onOpenFolder: () => void
+  subtitleTracks?: SubtitleTrack[]
+  referenceType?: SyncReferenceType
+  setReferenceType?: (t: SyncReferenceType) => void
+  referenceSubTrackIndex?: number | null
+  setReferenceSubTrackIndex?: (idx: number) => void
+  referenceSubPath?: string | null
+  onBrowseReferenceSub?: () => void
+  onClearReferenceSub?: () => void
 }
 
 export const Step3Sync: React.FC<Step3SyncProps> = ({
@@ -42,8 +52,18 @@ export const Step3Sync: React.FC<Step3SyncProps> = ({
   lastOutputDir,
   onStartSync,
   onCancelSync,
-  onOpenFolder
+  onOpenFolder,
+  subtitleTracks = [],
+  referenceType = 'audio',
+  setReferenceType,
+  referenceSubTrackIndex,
+  setReferenceSubTrackIndex,
+  referenceSubPath,
+  onBrowseReferenceSub,
+  onClearReferenceSub
 }) => {
+  const textSubTracks = subtitleTracks.filter((t) => t.isText)
+  const hasTextSubTracks = textSubTracks.length > 0
   const modes: { id: SyncMode; title: string; desc: string; icon: any }[] = [
     {
       id: 'Standard',
@@ -116,6 +136,128 @@ export const Step3Sync: React.FC<Step3SyncProps> = ({
               )}
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Reference Source Selector */}
+      {setReferenceType && (
+        <div
+          className={`mb-4 p-3 rounded-xl border transition-colors ${
+            unlocked
+              ? 'bg-app-card-inner border-app-card-inner-border'
+              : 'bg-app-card-locked border-app-card-border opacity-60 pointer-events-none'
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-app-text-muted">Sync Reference:</span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                disabled={!unlocked || isSyncing}
+                onClick={() => setReferenceType('audio')}
+                className={`px-2.5 py-1 rounded-lg text-xs font-medium flex items-center gap-1.5 border transition-colors cursor-pointer disabled:cursor-not-allowed ${
+                  referenceType === 'audio'
+                    ? 'bg-blue-50 border-blue-500 text-blue-700 dark:bg-blue-950/50 dark:border-blue-500 dark:text-blue-300'
+                    : 'bg-app-card border-app-card-border text-app-text-muted hover:text-app-text'
+                }`}
+              >
+                <Volume2 className="w-3.5 h-3.5" />
+                Video Audio Track
+              </button>
+
+              <button
+                type="button"
+                disabled={!unlocked || isSyncing || !hasTextSubTracks}
+                title={
+                  hasTextSubTracks
+                    ? 'Sync against an embedded text subtitle track from this video (.srt → .srt)'
+                    : 'No embedded text subtitle tracks found in this video'
+                }
+                onClick={() => setReferenceType('embedded-sub')}
+                className={`px-2.5 py-1 rounded-lg text-xs font-medium flex items-center gap-1.5 border transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                  referenceType === 'embedded-sub'
+                    ? 'bg-blue-50 border-blue-500 text-blue-700 dark:bg-blue-950/50 dark:border-blue-500 dark:text-blue-300'
+                    : 'bg-app-card border-app-card-border text-app-text-muted hover:text-app-text'
+                }`}
+              >
+                <FileText className="w-3.5 h-3.5" />
+                Embedded Subtitle
+              </button>
+
+              <button
+                type="button"
+                disabled={!unlocked || isSyncing}
+                onClick={() => {
+                  setReferenceType('external-sub')
+                  if (!referenceSubPath && onBrowseReferenceSub) {
+                    onBrowseReferenceSub()
+                  }
+                }}
+                className={`px-2.5 py-1 rounded-lg text-xs font-medium flex items-center gap-1.5 border transition-colors cursor-pointer disabled:cursor-not-allowed ${
+                  referenceType === 'external-sub'
+                    ? 'bg-blue-50 border-blue-500 text-blue-700 dark:bg-blue-950/50 dark:border-blue-500 dark:text-blue-300'
+                    : 'bg-app-card border-app-card-border text-app-text-muted hover:text-app-text'
+                }`}
+              >
+                <FolderOpen className="w-3.5 h-3.5" />
+                Reference .srt
+              </button>
+            </div>
+          </div>
+
+          {referenceType === 'embedded-sub' && hasTextSubTracks && (
+            <div className="mt-2.5 pt-2.5 border-t border-app-card-inner-border flex items-center justify-between gap-2">
+              <span className="text-[11px] text-app-text-muted">Embedded track:</span>
+              <select
+                disabled={!unlocked || isSyncing}
+                value={referenceSubTrackIndex ?? textSubTracks[0].index}
+                onChange={(e) => setReferenceSubTrackIndex?.(Number(e.target.value))}
+                className="text-xs bg-app-card border border-app-card-border rounded-lg px-2 py-1 text-app-text max-w-xs focus:outline-none focus:border-blue-500"
+              >
+                {textSubTracks.map((t) => (
+                  <option key={t.index} value={t.index}>
+                    Track #{t.index} — {t.language.toUpperCase()}
+                    {t.title ? ` (${t.title})` : ''}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          {referenceType === 'external-sub' && (
+            <div className="mt-2.5 pt-2.5 border-t border-app-card-inner-border flex items-center justify-between gap-2">
+              <span className="text-[11px] text-app-text-muted truncate">
+                {referenceSubPath ? (
+                  <>
+                    Reference: <span className="font-medium text-app-text">{referenceSubPath.split(/[\\/]/).pop()}</span>
+                  </>
+                ) : (
+                  'No reference .srt selected'
+                )}
+              </span>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  disabled={!unlocked || isSyncing}
+                  onClick={onBrowseReferenceSub}
+                  className="text-[11px] font-medium px-2 py-1 rounded-md bg-app-card border border-app-card-border hover:border-blue-400 text-app-text cursor-pointer"
+                >
+                  {referenceSubPath ? 'Change' : 'Browse .srt'}
+                </button>
+                {referenceSubPath && onClearReferenceSub && (
+                  <button
+                    type="button"
+                    disabled={!unlocked || isSyncing}
+                    onClick={onClearReferenceSub}
+                    title="Clear reference subtitle"
+                    className="p-1 rounded-md text-app-text-muted hover:text-rose-500 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
         </div>
       )}
 

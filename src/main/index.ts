@@ -777,6 +777,9 @@ app.whenReady().then(() => {
     mode: 'Standard' | 'Smart' | 'Split sync'
     trackIndex?: number | null
     subFps?: number | null
+    referenceType?: 'audio' | 'embedded-sub' | 'external-sub'
+    referenceSubTrackIndex?: number | null
+    referenceSubPath?: string | null
   }) => {
     if (activeSyncEngine) {
       activeSyncEngine.cancel()
@@ -785,6 +788,9 @@ app.whenReady().then(() => {
     params.video = cleanPathString(params.video)
     params.sub = cleanPathString(params.sub)
     params.out = cleanPathString(params.out)
+    if (params.referenceSubPath) {
+      params.referenceSubPath = cleanPathString(params.referenceSubPath)
+    }
 
     // Auto-increment (1), (2), etc. if output file already exists
     params.out = getUniqueFilePath(params.out)
@@ -799,7 +805,8 @@ app.whenReady().then(() => {
       event.sender.send('sync:event', { type: 'progress', percent, message, job: 'sync' })
     }
 
-    if (!params.video || !fs.existsSync(params.video)) {
+    const usingExternalRef = params.referenceType === 'external-sub' && Boolean(params.referenceSubPath)
+    if (!usingExternalRef && (!params.video || !fs.existsSync(params.video))) {
       logCb(`[ERROR] Video file does not exist or cannot be accessed: "${params.video}"`)
       statusCb('Failed: Video file not found')
       event.sender.send('sync:event', {
@@ -821,17 +828,63 @@ app.whenReady().then(() => {
       return { success: false, error: 'Subtitle file not found' }
     }
 
+    let resolvedRefSubPath: string | null = null
+    let tempExtractedRefPath: string | null = null
+
+    if (params.referenceType === 'external-sub') {
+      if (!params.referenceSubPath || !fs.existsSync(params.referenceSubPath)) {
+        logCb(`[ERROR] Reference subtitle file not found: "${params.referenceSubPath || ''}"`)
+        statusCb('Failed: Reference subtitle file not found')
+        event.sender.send('sync:event', { type: 'done', success: false, score: null })
+        return { success: false, error: 'Reference subtitle file not found' }
+      }
+      resolvedRefSubPath = params.referenceSubPath
+      logCb(`[REFERENCE] Using external reference subtitle: "${resolvedRefSubPath}"`)
+    } else if (
+      params.referenceType === 'embedded-sub' &&
+      params.referenceSubTrackIndex !== undefined &&
+      params.referenceSubTrackIndex !== null
+    ) {
+      statusCb('Extracting embedded reference subtitle track...')
+      progressCb(2, 'Extracting embedded reference subtitle track...')
+      const probeRes = await probeVideoFile(params.video)
+      const track = probeRes.subtitleTracks.find((t) => t.index === params.referenceSubTrackIndex)
+      if (!track || !track.isText) {
+        logCb(`[ERROR] Embedded subtitle track #${params.referenceSubTrackIndex} not found or not text-based.`)
+        statusCb('Failed: Embedded reference subtitle unavailable')
+        event.sender.send('sync:event', { type: 'done', success: false, score: null })
+        return { success: false, error: 'Embedded reference subtitle track unavailable' }
+      }
+      const extractRes = await extractSingleSubtitleTrack(
+        { videoPath: params.video, track, cleanTags: true, isTemporary: true },
+        logCb
+      )
+      if (!extractRes.success || !extractRes.outputPath || !fs.existsSync(extractRes.outputPath)) {
+        logCb(`[ERROR] Failed to extract embedded reference subtitle: ${extractRes.error || 'Unknown error'}`)
+        statusCb('Failed: Could not extract reference subtitle')
+        event.sender.send('sync:event', { type: 'done', success: false, score: null })
+        return { success: false, error: extractRes.error || 'Failed to extract reference subtitle' }
+      }
+      tempExtractedRefPath = extractRes.outputPath
+      resolvedRefSubPath = extractRes.outputPath
+      logCb(`[REFERENCE] Extracted embedded subtitle track #${track.index} (${track.language}) for .srt -> .srt alignment.`)
+    }
+
     const currentEngine = new SyncEngine(logCb, statusCb, progressCb)
     activeSyncEngine = currentEngine
+    const engineParams = {
+      ...params,
+      referenceSubPath: resolvedRefSubPath
+    }
 
     try {
       let result: { success: boolean; score: number | null }
       if (params.mode === 'Smart') {
-        result = await currentEngine.runSmart(params)
+        result = await currentEngine.runSmart(engineParams)
       } else if (params.mode === 'Split sync') {
-        result = await currentEngine.runSplit(params)
+        result = await currentEngine.runSplit(engineParams)
       } else {
-        result = await currentEngine.runStandard(params)
+        result = await currentEngine.runStandard(engineParams)
       }
 
       if (currentEngine.isCancelled() || (activeSyncEngine && activeSyncEngine.isCancelled())) {
@@ -889,6 +942,12 @@ app.whenReady().then(() => {
         activeSyncEngine = null
       }
       return { success: false }
+    } finally {
+      if (tempExtractedRefPath && fs.existsSync(tempExtractedRefPath)) {
+        try {
+          fs.unlinkSync(tempExtractedRefPath)
+        } catch (e) {}
+      }
     }
   })
 
