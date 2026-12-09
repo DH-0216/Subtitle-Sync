@@ -3,7 +3,7 @@ import { join, basename } from 'path'
 import * as fs from 'fs'
 import { probeVideoFile, findBinary, getSubtitleSyncDetails } from './media'
 import { SyncEngine } from './syncEngine'
-import { parseSrt, getUniqueFilePath } from './srtTools'
+import { parseSrt, getUniqueFilePath, detectLeadingRecap, createRecapTrimmedSrt } from './srtTools'
 import { analyzeRecommendation } from './recommender'
 import {
   getWhisperModelPath,
@@ -780,6 +780,7 @@ app.whenReady().then(() => {
     referenceType?: 'audio' | 'embedded-sub' | 'external-sub'
     referenceSubTrackIndex?: number | null
     referenceSubPath?: string | null
+    skipIntroRecap?: boolean
   }) => {
     if (activeSyncEngine) {
       activeSyncEngine.cancel()
@@ -870,10 +871,29 @@ app.whenReady().then(() => {
       logCb(`[REFERENCE] Extracted embedded subtitle track #${track.index} (${track.language}) for .srt -> .srt alignment.`)
     }
 
+    let tempTrimmedSubPath: string | null = null
+
+    let effectiveSubPath = params.sub
+    if (params.skipIntroRecap && params.sub.toLowerCase().endsWith('.srt')) {
+      try {
+        const rawSub = fs.readFileSync(params.sub, 'utf-8')
+        const detectedRecap = detectLeadingRecap(parseSrt(rawSub))
+        if (detectedRecap) {
+          const candidateTrimmed = join(app.getPath('temp'), `subsync_norecap_${Date.now()}.srt`)
+          if (createRecapTrimmedSrt(params.sub, candidateTrimmed, detectedRecap.cueCount)) {
+            tempTrimmedSubPath = candidateTrimmed
+            effectiveSubPath = candidateTrimmed
+            logCb(`[RECAP] Skipped leading intro recap (Cues 1-${detectedRecap.cueCount}, ends ${detectedRecap.endTimeStr}) per user option.`)
+          }
+        }
+      } catch {}
+    }
+
     const currentEngine = new SyncEngine(logCb, statusCb, progressCb)
     activeSyncEngine = currentEngine
     const engineParams = {
       ...params,
+      sub: effectiveSubPath,
       referenceSubPath: resolvedRefSubPath
     }
 
@@ -946,6 +966,11 @@ app.whenReady().then(() => {
       if (tempExtractedRefPath && fs.existsSync(tempExtractedRefPath)) {
         try {
           fs.unlinkSync(tempExtractedRefPath)
+        } catch (e) {}
+      }
+      if (tempTrimmedSubPath && fs.existsSync(tempTrimmedSubPath)) {
+        try {
+          fs.unlinkSync(tempTrimmedSubPath)
         } catch (e) {}
       }
     }

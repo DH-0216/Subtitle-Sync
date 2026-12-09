@@ -44,6 +44,7 @@ export function useSyncWorkflow(options: UseSyncWorkflowOptions = {}) {
   const [referenceType, setReferenceType] = useState<SyncReferenceType>('audio')
   const [referenceSubTrackIndex, setReferenceSubTrackIndex] = useState<number | null>(null)
   const [referenceSubPath, setReferenceSubPath] = useState<string | null>(null)
+  const [skipIntroRecap, setSkipIntroRecap] = useState(false)
 
   const syncCancelledRef = useRef(false)
   const currentSubIndexRef = useRef(0)
@@ -273,7 +274,8 @@ export function useSyncWorkflow(options: UseSyncWorkflowOptions = {}) {
         trackIndex: selectedTrack,
         referenceType,
         referenceSubTrackIndex,
-        referenceSubPath
+        referenceSubPath,
+        skipIntroRecap
       })
       if (syncCancelledRef.current || res?.cancelled) {
         syncCancelledRef.current = true
@@ -316,7 +318,7 @@ export function useSyncWorkflow(options: UseSyncWorkflowOptions = {}) {
       setStatusMessage('Synchronization failed.')
       toast.error('Synchronization failed. Please check logs or try another sync mode.', { duration: 4000 })
     }
-  }, [addLog, notifyJobComplete, referenceSubPath, referenceSubTrackIndex, referenceType, selectedTrack, subtitles, syncMode, videoPath])
+  }, [addLog, notifyJobComplete, referenceSubPath, referenceSubTrackIndex, referenceType, selectedTrack, skipIntroRecap, subtitles, syncMode, videoPath])
 
   const handleCancelSync = useCallback(async () => {
     syncCancelledRef.current = true
@@ -334,6 +336,7 @@ export function useSyncWorkflow(options: UseSyncWorkflowOptions = {}) {
 
   const resetSyncState = useCallback(() => {
     setUserSelectedMode(false)
+    setSkipIntroRecap(false)
     setProgress(0)
     setStatusMessage('')
     setLastOutputDir(null)
@@ -368,6 +371,8 @@ export function useSyncWorkflow(options: UseSyncWorkflowOptions = {}) {
     referenceSubPath,
     setReferenceSubPath,
     handleBrowseReferenceSub,
+    skipIntroRecap,
+    setSkipIntroRecap,
     isSyncingRef,
     syncCancelledRef,
     handleAddSubtitles,

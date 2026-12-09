@@ -101,6 +101,11 @@ export interface IElectronAPI {
       title: string
       hint: string
       type: 'warning' | 'success' | 'info'
+      recapInfo?: {
+        cueCount: number
+        endMs: number
+        endTimeStr: string
+      } | null
     }>
     startSync: (params: {
       video: string
@@ -112,6 +117,7 @@ export interface IElectronAPI {
       referenceType?: 'audio' | 'embedded-sub' | 'external-sub'
       referenceSubTrackIndex?: number | null
       referenceSubPath?: string | null
+      skipIntroRecap?: boolean
     }) => Promise<{ success: boolean; cancelled?: boolean }>
     cancelSync: () => Promise<boolean>
     onEvent: (callback: (data: any) => void) => () => void

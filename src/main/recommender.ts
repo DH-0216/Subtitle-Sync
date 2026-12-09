@@ -3,13 +3,14 @@
  * Faithfully ports the original Python recommender logic with release detection & heuristics.
  */
 import { VideoSyncDetails, getReleaseTypeAndCut, detectSubtitleFps } from './media'
-import { SrtCue } from './srtTools'
+import { SrtCue, LeadingRecapInfo, detectLeadingRecap } from './srtTools'
 
 export interface Recommendation {
   mode: 'Standard' | 'Smart' | 'Split sync'
   title: string
   hint: string
   type: 'warning' | 'success' | 'info'
+  recapInfo?: LeadingRecapInfo | null
 }
 
 // Physical cut editions that add/remove/rearrange scenes
@@ -22,6 +23,21 @@ const BROADCAST_SOURCES = ['hdtv', 'pdtv', 'dsrip', 'tvrip']
 const CONTINUOUS_SOURCES = ['bluray', 'web', 'dvd']
 
 export function analyzeRecommendation(
+  video: VideoSyncDetails | null,
+  cues: SrtCue[],
+  subFileName: string,
+  videoFileName: string,
+  subContent?: string
+): Recommendation {
+  const recapInfo = cues.length > 0 ? detectLeadingRecap(cues) : null
+  const result = analyzeRecommendationCore(video, cues, subFileName, videoFileName, subContent)
+  return {
+    ...result,
+    recapInfo
+  }
+}
+
+function analyzeRecommendationCore(
   video: VideoSyncDetails | null,
   cues: SrtCue[],
   subFileName: string,

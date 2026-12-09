@@ -72,6 +72,7 @@ const api = {
       referenceType?: 'audio' | 'embedded-sub' | 'external-sub'
       referenceSubTrackIndex?: number | null
       referenceSubPath?: string | null
+      skipIntroRecap?: boolean
     }) => ipcRenderer.invoke('engine:startSync', params),
     cancelSync: () => ipcRenderer.invoke('engine:cancelSync'),
     onEvent: (callback: (data: any) => void) => {

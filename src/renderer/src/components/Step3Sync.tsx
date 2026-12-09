@@ -12,6 +12,11 @@ export interface RecommendationData {
   title: string
   hint: string
   type: 'warning' | 'success' | 'info'
+  recapInfo?: {
+    cueCount: number
+    endMs: number
+    endTimeStr: string
+  } | null
 }
 
 interface Step3SyncProps {
@@ -37,6 +42,8 @@ interface Step3SyncProps {
   referenceSubPath?: string | null
   onBrowseReferenceSub?: () => void
   onClearReferenceSub?: () => void
+  skipIntroRecap?: boolean
+  setSkipIntroRecap?: (skip: boolean) => void
 }
 
 export const Step3Sync: React.FC<Step3SyncProps> = ({
@@ -60,7 +67,9 @@ export const Step3Sync: React.FC<Step3SyncProps> = ({
   setReferenceSubTrackIndex,
   referenceSubPath,
   onBrowseReferenceSub,
-  onClearReferenceSub
+  onClearReferenceSub,
+  skipIntroRecap = false,
+  setSkipIntroRecap
 }) => {
   const textSubTracks = subtitleTracks.filter((t) => t.isText)
   const hasTextSubTracks = textSubTracks.length > 0
@@ -136,6 +145,22 @@ export const Step3Sync: React.FC<Step3SyncProps> = ({
               )}
             </div>
           </div>
+
+          {recommendation.recapInfo && setSkipIntroRecap && (
+            <label className="mt-1 pt-2 border-t border-current/15 flex items-center gap-2 text-xs cursor-pointer select-none">
+              <input
+                type="checkbox"
+                disabled={isSyncing}
+                checked={skipIntroRecap}
+                onChange={(e) => setSkipIntroRecap(e.target.checked)}
+                className="rounded border-app-card-border text-blue-600 focus:ring-blue-500 cursor-pointer"
+              />
+              <span>
+                Intro recap detected (Cues 1–{recommendation.recapInfo.cueCount}, ends {recommendation.recapInfo.endTimeStr}) —{' '}
+                <strong>Skip recap during sync</strong> (enable if your video has no recap)
+              </span>
+            </label>
+          )}
         </div>
       )}
 

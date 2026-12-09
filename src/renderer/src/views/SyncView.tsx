@@ -149,6 +149,8 @@ export const SyncView: React.FC<SyncViewProps> = (props) => {
           workflow?.setReferenceSubPath(null)
           workflow?.setReferenceType('audio')
         }}
+        skipIntroRecap={workflow?.skipIntroRecap}
+        setSkipIntroRecap={workflow?.setSkipIntroRecap}
       />
     </>
   )
