@@ -369,3 +369,114 @@ export function getUniqueFilePath(targetPath: string): string {
   }
   return candidate
 }
+
+export interface LeadingRecapInfo {
+  cueCount: number
+  endMs: number
+  endTimeStr: string
+}
+
+const RECAP_KEYWORDS = [
+  'previously on',
+  'last season on',
+  'last week on',
+  'පසුගිය කතා',
+  'පසුගිය සමයෙන්'
+]
+
+const CREDIT_KEYWORDS = [
+  'www.',
+  '.com',
+  '.lk',
+  '.org',
+  'baiscopelk',
+  'opensubtitles',
+  'subscene',
+  'zoom.lk',
+  'cineru'
+]
+
+function isStyledRecapCue(text: string): boolean {
+  const lower = text.toLowerCase()
+  return lower.includes('<i>') || lower.includes('<font')
+}
+
+function isCreditCue(text: string): boolean {
+  const lower = text.toLowerCase()
+  return CREDIT_KEYWORDS.some((kw) => lower.includes(kw))
+}
+
+/**
+ * Detects a leading TV "Previously on..." recap (and optional trailing site banner)
+ * at the start of an SRT file so sync can skip it when the video lacks the recap.
+ */
+export function detectLeadingRecap(cues: SrtCue[]): LeadingRecapInfo | null {
+  if (!cues || cues.length < 15) return null
+
+  const firstFewText = cues
+    .slice(0, 3)
+    .map((c) => c.text.toLowerCase())
+    .join(' ')
+  const hasExplicitRecapKeyword = RECAP_KEYWORDS.some((kw) => firstFewText.includes(kw))
+  const startsStyled = isStyledRecapCue(cues[0].text)
+
+  if (!hasExplicitRecapKeyword && !startsStyled) return null
+
+  const maxInspect = Math.min(cues.length - 10, 80)
+  let endIdx = 0
+
+  for (let i = 0; i < maxInspect; i++) {
+    const c = cues[i]
+    if (c.startMs > 300_000) break
+
+    const styled = isStyledRecapCue(c.text)
+    const credit = isCreditCue(c.text)
+
+    if (styled || credit || (hasExplicitRecapKeyword && i === 0)) {
+      endIdx = i + 1
+      // Stop right after a site credit banner that follows the recap
+      if (credit && i >= 2) {
+        break
+      }
+      // If there's a large gap (>= 8s) to the next cue and next cue isn't styled/credit, recap ended
+      const next = cues[i + 1]
+      if (next && next.startMs - c.endMs >= 8000 && !isStyledRecapCue(next.text) && !isCreditCue(next.text)) {
+        break
+      }
+    } else {
+      break
+    }
+  }
+
+  // Require at least 3 cues and >= 20s duration (unless explicit recap keyword + >= 3 cues)
+  if (endIdx < 3) return null
+  const endMs = cues[endIdx - 1].endMs
+  const spanMs = endMs - cues[0].startMs
+  if (!hasExplicitRecapKeyword && spanMs < 20_000) return null
+  if (cues.length - endIdx < 10) return null
+
+  return {
+    cueCount: endIdx,
+    endMs,
+    endTimeStr: formatHms(endMs)
+  }
+}
+
+/**
+ * Writes a temporary SRT copy with the first `skipCueCount` cues removed.
+ */
+export function createRecapTrimmedSrt(srcPath: string, outPath: string, skipCueCount: number): boolean {
+  try {
+    const content = fs.readFileSync(srcPath, 'utf-8')
+    const cues = parseSrt(content)
+    if (!cues || cues.length <= skipCueCount) return false
+    const trimmed = cues.slice(skipCueCount).map((c, idx) => ({
+      ...c,
+      index: idx + 1
+    }))
+    fs.writeFileSync(outPath, writeSrt(trimmed), 'utf-8')
+    return true
+  } catch {
+    return false
+  }
+}

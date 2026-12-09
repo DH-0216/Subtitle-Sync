@@ -109,7 +109,9 @@ export async function getActiveFallbackChain(
   }
 
   try {
-    const res = await fetch(getGeminiVerifyUrl(apiKey))
+    const res = await fetch(getGeminiVerifyUrl(), {
+      headers: { 'x-goog-api-key': apiKey }
+    })
     if (res.ok) {
       const data = await res.json()
       const rawList = Array.isArray(data?.models) ? data.models : []
@@ -333,9 +335,12 @@ export async function translateCuesWithGemini(
           }
 
           try {
-            const response = await fetch(getGeminiGenerateUrl(apiKey, model), {
+            const response = await fetch(getGeminiGenerateUrl(model), {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              headers: {
+                'Content-Type': 'application/json',
+                'x-goog-api-key': apiKey
+              },
               body: JSON.stringify(requestBody),
               signal: buildRequestSignal(options?.abortSignal)
             })

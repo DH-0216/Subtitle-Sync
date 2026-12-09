@@ -301,7 +301,9 @@ export function useSettingsModalState(props: SettingsModalProps = {}) {
       } else {
         const providerMeta = getAiProvider(draftProvider);
         if (draftProvider === "gemini") {
-          const response = await fetch(getGeminiVerifyUrl(cleanKey));
+          const response = await fetch(getGeminiVerifyUrl(), {
+            headers: { "x-goog-api-key": cleanKey },
+          });
           if (response.ok) {
             const data = await response.json().catch(() => null);
             const rawModels = (data?.models || [])

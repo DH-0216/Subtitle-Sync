@@ -30,6 +30,9 @@ export interface IElectronAPI {
   window: {
     setBackgroundMaterial: (material: 'acrylic' | 'mica' | 'none') => Promise<boolean>
   }
+  network: {
+    checkOnline: () => Promise<boolean>
+  }
   notification: {
     show: (title: string, body: string) => Promise<boolean>
   }
@@ -98,6 +101,11 @@ export interface IElectronAPI {
       title: string
       hint: string
       type: 'warning' | 'success' | 'info'
+      recapInfo?: {
+        cueCount: number
+        endMs: number
+        endTimeStr: string
+      } | null
     }>
     startSync: (params: {
       video: string
@@ -106,6 +114,10 @@ export interface IElectronAPI {
       mode: 'Standard' | 'Smart' | 'Split sync'
       trackIndex?: number | null
       subFps?: number | null
+      referenceType?: 'audio' | 'embedded-sub' | 'external-sub'
+      referenceSubTrackIndex?: number | null
+      referenceSubPath?: string | null
+      skipIntroRecap?: boolean
     }) => Promise<{ success: boolean; cancelled?: boolean }>
     cancelSync: () => Promise<boolean>
     onEvent: (callback: (data: any) => void) => () => void

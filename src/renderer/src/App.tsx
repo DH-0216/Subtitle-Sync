@@ -149,26 +149,74 @@ export default function App() {
   // 8. Batch Process Workflow Hook
   const batch = useBatchWorkflow()
 
-  // Online / Offline Listeners
+  // Online / Offline Listeners + Real Connectivity Probe
   useEffect(() => {
+    let mounted = true
+    let inFlight = false
+
+    const applyStatus = (online: boolean, showToast: boolean) => {
+      if (!mounted) return
+      const prev = useUIStore.getState().isOnline
+      if (prev === online) return
+      setIsOnline(online)
+      if (!showToast) return
+      if (online) {
+        toast.success('Internet connection restored!', { duration: 3500, icon: '🌐' })
+      } else {
+        toast('You are now in Offline Mode. Subtitle sync and movie transcription run 100% locally!', {
+          duration: 5500,
+          icon: '📡'
+        })
+      }
+    }
+
+    const verifyConnectivity = async (showToast: boolean) => {
+      if (inFlight) return
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        applyStatus(false, showToast)
+        return
+      }
+      if (!window.api?.network?.checkOnline) {
+        applyStatus(true, showToast)
+        return
+      }
+      inFlight = true
+      try {
+        const reachable = await window.api.network.checkOnline()
+        applyStatus(reachable, showToast)
+      } catch {
+        applyStatus(false, showToast)
+      } finally {
+        inFlight = false
+      }
+    }
+
     const handleOnline = () => {
-      setIsOnline(true)
-      toast.success('Internet connection restored!', { duration: 3500, icon: '🌐' })
+      void verifyConnectivity(true)
     }
     const handleOffline = () => {
-      setIsOnline(false)
-      toast('You are now in Offline Mode. Subtitle sync and movie transcription run 100% locally!', {
-        duration: 5500,
-        icon: '📡'
-      })
+      applyStatus(false, true)
     }
+    const handleFocus = () => {
+      void verifyConnectivity(true)
+    }
+
+    void verifyConnectivity(false)
+    const intervalId = window.setInterval(() => {
+      void verifyConnectivity(true)
+    }, 30_000)
+
     window.addEventListener('online', handleOnline)
     window.addEventListener('offline', handleOffline)
+    window.addEventListener('focus', handleFocus)
     return () => {
+      mounted = false
+      window.clearInterval(intervalId)
       window.removeEventListener('online', handleOnline)
       window.removeEventListener('offline', handleOffline)
+      window.removeEventListener('focus', handleFocus)
     }
-  }, [])
+  }, [setIsOnline])
 
   // Global Drag & Drop browser navigation guard
   useEffect(() => {

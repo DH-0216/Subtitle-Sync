@@ -37,17 +37,17 @@ export function getWhisperModelDownloadUrl(modelFileName: string): string {
 }
 
 /**
- * Construct Google Gemini model URL for key verification (checks models list)
+ * Construct Google Gemini model URL for key verification (pass key via x-goog-api-key header)
  */
-export function getGeminiVerifyUrl(apiKey: string): string {
-  return `${EXTERNAL_LINKS.GEMINI_MODELS_API}?key=${apiKey}`
+export function getGeminiVerifyUrl(): string {
+  return EXTERNAL_LINKS.GEMINI_MODELS_API
 }
 
 /**
- * Construct Google Gemini generate content URL for AI translation.
+ * Construct Google Gemini generate content URL for AI translation (pass key via x-goog-api-key header).
  * Uses the requested model, or dynamically falls back to Google's dynamic alias 'gemini-flash'.
  */
-export function getGeminiGenerateUrl(apiKey: string, model?: string): string {
+export function getGeminiGenerateUrl(model?: string): string {
   const target = model && model !== 'auto' ? model : 'gemini-flash'
-  return `https://generativelanguage.googleapis.com/v1beta/models/${target}:generateContent?key=${apiKey}`
+  return `https://generativelanguage.googleapis.com/v1beta/models/${target}:generateContent`
 }

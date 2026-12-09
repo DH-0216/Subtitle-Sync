@@ -16,6 +16,7 @@ export interface SyncOptions {
   mode: 'Standard' | 'Smart' | 'Split sync'
   trackIndex?: number | null
   subFps?: number | null
+  referenceSubPath?: string | null
 }
 
 export type LogCallback = (line: string) => void
@@ -205,11 +206,16 @@ export class SyncEngine {
    */
   public async runStandard(options: SyncOptions): Promise<{ success: boolean; score: number | null }> {
     this.currentOut = options.out
-    this.onStatus('Running Standard 1-pass synchronization...')
+    const referenceInput = options.referenceSubPath || options.video
+    this.onStatus(
+      options.referenceSubPath
+        ? 'Running Standard 1-pass synchronization (reference subtitle)...'
+        : 'Running Standard 1-pass synchronization...'
+    )
     this.onProgress(5, 'Initializing alignment engine...')
     const extra: string[] = []
 
-    if (options.trackIndex !== undefined && options.trackIndex !== null) {
+    if (!options.referenceSubPath && options.trackIndex !== undefined && options.trackIndex !== null) {
       extra.push('--reference-stream', `0:a:${options.trackIndex}`)
     }
     if (options.subFps) {
@@ -217,7 +223,7 @@ export class SyncEngine {
     }
 
     const { code, score } = await this.runSinglePass(
-      options.video,
+      referenceInput,
       options.sub,
       options.out,
       extra,
@@ -259,8 +265,9 @@ export class SyncEngine {
    */
   public async runSmart(options: SyncOptions): Promise<{ success: boolean; score: number | null }> {
     this.currentOut = options.out
+    const referenceInput = options.referenceSubPath || options.video
     const extraBase: string[] = []
-    if (options.trackIndex !== undefined && options.trackIndex !== null) {
+    if (!options.referenceSubPath && options.trackIndex !== undefined && options.trackIndex !== null) {
       extraBase.push('--reference-stream', `0:a:${options.trackIndex}`)
     }
     if (options.subFps) {
@@ -268,12 +275,18 @@ export class SyncEngine {
     }
 
     const tempDir = fs.mkdtempSync(join(os.tmpdir(), 'subsync_smart_'))
-    const passes = [
-      { name: 'Base search', flags: [] },
-      { name: 'Wide search (±15m)', flags: ['--max-offset-seconds', '900'] },
-      { name: 'Speed drift correction (--gss)', flags: ['--gss'] },
-      { name: 'Auditok speech detector', flags: ['--vad', 'auditok'] }
-    ]
+    const passes = options.referenceSubPath
+      ? [
+          { name: 'Base search', flags: [] },
+          { name: 'Wide search (±15m)', flags: ['--max-offset-seconds', '900'] },
+          { name: 'Speed drift correction (--gss)', flags: ['--gss'] }
+        ]
+      : [
+          { name: 'Base search', flags: [] },
+          { name: 'Wide search (±15m)', flags: ['--max-offset-seconds', '900'] },
+          { name: 'Speed drift correction (--gss)', flags: ['--gss'] },
+          { name: 'Auditok speech detector', flags: ['--vad', 'auditok'] }
+        ]
 
     let bestScore = -Infinity
     let bestFile: string | null = null
@@ -292,7 +305,7 @@ export class SyncEngine {
         const flags = [...extraBase, ...p.flags]
 
         const res = await this.runSinglePass(
-          options.video,
+          referenceInput,
           options.sub,
           passOut,
           flags,
@@ -336,28 +349,69 @@ export class SyncEngine {
    */
   public async runSplit(options: SyncOptions): Promise<{ success: boolean; score: number | null }> {
     this.currentOut = options.out
-    this.onStatus('Running Split Sync (piecewise cut alignment)...')
+    const referenceInput = options.referenceSubPath || options.video
+    this.onStatus(
+      options.referenceSubPath
+        ? 'Running Split Sync (reference subtitle piecewise alignment)...'
+        : 'Running Split Sync (piecewise cut alignment)...'
+    )
     this.onProgress(5, 'Initializing piecewise alignment engine...')
 
     const extra: string[] = ['--split-penalty', '7', '--max-offset-seconds', '900']
 
-    if (options.trackIndex !== undefined && options.trackIndex !== null) {
+    if (!options.referenceSubPath && options.trackIndex !== undefined && options.trackIndex !== null) {
       extra.push('--reference-stream', `0:a:${options.trackIndex}`)
     }
     if (options.subFps) {
       extra.push('--sub-fps', String(options.subFps))
     }
 
-    const { code, score } = await this.runSinglePass(
-      options.video,
-      options.sub,
-      options.out,
-      extra,
-      (passPct) => {
-        const scaled = Math.min(98, Math.max(5, passPct))
-        this.onProgress(scaled, `Split Sync: Aligning cuts (${scaled}%)...`)
+    let currentPct = 5
+    let solveTimer: ReturnType<typeof setInterval> | null = null
+
+    let code = 1
+    let score: number | null = null
+    try {
+      const res = await this.runSinglePass(
+        referenceInput,
+        options.sub,
+        options.out,
+        extra,
+        (passPct) => {
+          // Scale ffsubsync pre-alignment (extraction/VAD) into 5-65% so solving cuts has room up to 97%
+          const vadScaled = Math.min(65, Math.max(5, Math.round(5 + (passPct / 100) * 60)))
+          if (vadScaled > currentPct) {
+            currentPct = vadScaled
+          }
+
+          if (passPct < 100) {
+            this.onProgress(currentPct, `Split Sync: Analyzing audio & speech (${currentPct}%)...`)
+          } else if (!solveTimer && !this.cancelled) {
+            this.onProgress(currentPct, `Split Sync: Aligning cuts (${currentPct}%)...`)
+            solveTimer = setInterval(() => {
+              if (this.cancelled) {
+                if (solveTimer) {
+                  clearInterval(solveTimer)
+                  solveTimer = null
+                }
+                return
+              }
+              if (currentPct < 97) {
+                currentPct = Math.min(97, currentPct + Math.max(1, Math.ceil((97 - currentPct) * 0.1)))
+                this.onProgress(currentPct, `Split Sync: Aligning cuts (${currentPct}%)...`)
+              }
+            }, 1500)
+          }
+        }
+      )
+      code = res.code
+      score = res.score
+    } finally {
+      if (solveTimer) {
+        clearInterval(solveTimer)
+        solveTimer = null
       }
-    )
+    }
 
     if (this.cancelled || code !== 0) {
       if (fs.existsSync(options.out)) {

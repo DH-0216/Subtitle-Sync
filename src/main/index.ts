@@ -1,9 +1,9 @@
-import { app, shell, BrowserWindow, ipcMain, dialog, safeStorage, Menu, MenuItem, clipboard, Notification } from 'electron'
+import { app, shell, BrowserWindow, ipcMain, dialog, safeStorage, Menu, MenuItem, clipboard, Notification, net, session } from 'electron'
 import { join, basename } from 'path'
 import * as fs from 'fs'
 import { probeVideoFile, findBinary, getSubtitleSyncDetails } from './media'
 import { SyncEngine } from './syncEngine'
-import { parseSrt, getUniqueFilePath } from './srtTools'
+import { parseSrt, getUniqueFilePath, detectLeadingRecap, createRecapTrimmedSrt } from './srtTools'
 import { analyzeRecommendation } from './recommender'
 import {
   getWhisperModelPath,
@@ -66,17 +66,18 @@ let activeSyncEngine: SyncEngine | null = null
 const settingsDir = app.getPath('userData')
 const settingsFile = join(settingsDir, 'settings.json')
 
-function encryptSecret(plainText: string): string {
+function encryptSecret(plainText: string): string | null {
   if (!plainText || typeof plainText !== 'string') return ''
   try {
     if (safeStorage.isEncryptionAvailable()) {
       const encrypted = safeStorage.encryptString(plainText)
       return encrypted.toString('base64')
     }
+    console.warn('[SECURITY] OS DPAPI/keychain encryption unavailable; refusing to persist API key in plaintext.')
   } catch (err) {
     console.error('Failed to encrypt secret with DPAPI:', err)
   }
-  return plainText
+  return null
 }
 
 function decryptSecret(cipherText: string): string {
@@ -87,10 +88,10 @@ function decryptSecret(cipherText: string): string {
       return safeStorage.decryptString(buffer)
     }
   } catch (err) {
-    // If decryption fails (e.g. legacy plain text), fallback to raw
-    return cipherText
+    console.warn('[SECURITY] Failed to decrypt stored secret:', err)
+    return ''
   }
-  return cipherText
+  return ''
 }
 
 function loadSettings() {
@@ -133,8 +134,11 @@ function saveSettings(settings: any) {
 
     // Encrypt sensitive API key using OS DPAPI before writing to disk
     if (toSave.aiApiKey) {
-      toSave.aiApiKeyEncrypted = encryptSecret(toSave.aiApiKey)
-      delete toSave.aiApiKey // Remove plain-text key from disk JSON
+      const encrypted = encryptSecret(toSave.aiApiKey)
+      if (encrypted !== null) {
+        toSave.aiApiKeyEncrypted = encrypted
+      }
+      delete toSave.aiApiKey // Never persist plain-text key to disk JSON
     }
 
     fs.writeFileSync(settingsFile, JSON.stringify(toSave, null, 2), 'utf-8')
@@ -162,7 +166,7 @@ function createWindow(): void {
     icon: fs.existsSync(iconPath) ? iconPath : undefined,
     webPreferences: {
       preload: join(__dirname, '../preload/index.js'),
-      sandbox: false,
+      sandbox: true,
       contextIsolation: true
     }
   })
@@ -206,14 +210,46 @@ function createWindow(): void {
     mainWindow?.show()
   })
 
+  const isAllowedExternalUrl = (rawUrl: string): boolean => {
+    try {
+      const parsed = new URL(rawUrl)
+      return parsed.protocol === 'https:' || parsed.protocol === 'http:'
+    } catch {
+      return false
+    }
+  }
+
   mainWindow.webContents.setWindowOpenHandler((details) => {
-    shell.openExternal(details.url)
+    if (isAllowedExternalUrl(details.url)) {
+      shell.openExternal(details.url)
+    }
     return { action: 'deny' }
+  })
+
+  mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
+    const devUrl = process.env['ELECTRON_RENDERER_URL']
+    if (devUrl && targetUrl.startsWith(devUrl)) {
+      return
+    }
+    if (targetUrl.startsWith('file://')) {
+      return
+    }
+    event.preventDefault()
   })
 
   if (process.env['ELECTRON_RENDERER_URL']) {
     mainWindow.loadURL(process.env['ELECTRON_RENDERER_URL'])
   } else {
+    session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+      callback({
+        responseHeaders: {
+          ...details.responseHeaders,
+          'Content-Security-Policy': [
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' https://api.openai.com https://generativelanguage.googleapis.com https://api.github.com; object-src 'none'; base-uri 'self'"
+          ]
+        }
+      })
+    })
     mainWindow.loadFile(join(__dirname, '../renderer/index.html'))
   }
 }
@@ -518,16 +554,42 @@ app.whenReady().then(() => {
   })
 
   ipcMain.handle('shell:openExternal', async (_event, url: string) => {
-    if (url && (url.startsWith('https://') || url.startsWith('http://'))) {
-      shell.openExternal(url)
-      return true
-    }
+    try {
+      const parsed = new URL(url)
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        shell.openExternal(url)
+        return true
+      }
+    } catch {}
     return false
   })
 
   // IPC: Settings
   ipcMain.handle('settings:load', () => loadSettings())
   ipcMain.handle('settings:save', (_event, settings) => saveSettings(settings))
+
+  // IPC: Network Connectivity Check (verifies actual internet reachability beyond navigator.onLine)
+  ipcMain.handle('network:checkOnline', async () => {
+    const probe = async (url: string): Promise<void> => {
+      const res = await net.fetch(url, {
+        method: 'HEAD',
+        cache: 'no-store',
+        signal: AbortSignal.timeout(3000)
+      })
+      if (!res.ok && res.status !== 204) {
+        throw new Error(`HTTP ${res.status}`)
+      }
+    }
+    try {
+      await Promise.any([
+        probe('https://clients3.google.com/generate_204'),
+        probe('https://www.cloudflare.com/cdn-cgi/trace')
+      ])
+      return true
+    } catch {
+      return false
+    }
+  })
 
   // IPC: Window Material (Acrylic / Mica / None)
   ipcMain.handle('window:setBackgroundMaterial', (_event, material: 'acrylic' | 'mica' | 'none') => {
@@ -552,8 +614,10 @@ app.whenReady().then(() => {
   ) => Promise<{ success: boolean; models: Array<{ id: string; name: string; description?: string }>; error?: string }>
 
   const fetchGeminiModels: ModelFetcher = async (cleanKey) => {
-    const url = getGeminiVerifyUrl(cleanKey)
-    const res = await fetch(url)
+    const url = getGeminiVerifyUrl()
+    const res = await fetch(url, {
+      headers: { 'x-goog-api-key': cleanKey }
+    })
     if (!res.ok) {
       const errJson = await res.json().catch(() => null)
       const errMsg = errJson?.error?.message || `HTTP ${res.status}`
@@ -754,6 +818,10 @@ app.whenReady().then(() => {
     mode: 'Standard' | 'Smart' | 'Split sync'
     trackIndex?: number | null
     subFps?: number | null
+    referenceType?: 'audio' | 'embedded-sub' | 'external-sub'
+    referenceSubTrackIndex?: number | null
+    referenceSubPath?: string | null
+    skipIntroRecap?: boolean
   }) => {
     if (activeSyncEngine) {
       activeSyncEngine.cancel()
@@ -762,6 +830,9 @@ app.whenReady().then(() => {
     params.video = cleanPathString(params.video)
     params.sub = cleanPathString(params.sub)
     params.out = cleanPathString(params.out)
+    if (params.referenceSubPath) {
+      params.referenceSubPath = cleanPathString(params.referenceSubPath)
+    }
 
     // Auto-increment (1), (2), etc. if output file already exists
     params.out = getUniqueFilePath(params.out)
@@ -776,7 +847,8 @@ app.whenReady().then(() => {
       event.sender.send('sync:event', { type: 'progress', percent, message, job: 'sync' })
     }
 
-    if (!params.video || !fs.existsSync(params.video)) {
+    const usingExternalRef = params.referenceType === 'external-sub' && Boolean(params.referenceSubPath)
+    if (!usingExternalRef && (!params.video || !fs.existsSync(params.video))) {
       logCb(`[ERROR] Video file does not exist or cannot be accessed: "${params.video}"`)
       statusCb('Failed: Video file not found')
       event.sender.send('sync:event', {
@@ -798,17 +870,82 @@ app.whenReady().then(() => {
       return { success: false, error: 'Subtitle file not found' }
     }
 
+    let resolvedRefSubPath: string | null = null
+    let tempExtractedRefPath: string | null = null
+
+    if (params.referenceType === 'external-sub') {
+      if (!params.referenceSubPath || !fs.existsSync(params.referenceSubPath)) {
+        logCb(`[ERROR] Reference subtitle file not found: "${params.referenceSubPath || ''}"`)
+        statusCb('Failed: Reference subtitle file not found')
+        event.sender.send('sync:event', { type: 'done', success: false, score: null })
+        return { success: false, error: 'Reference subtitle file not found' }
+      }
+      resolvedRefSubPath = params.referenceSubPath
+      logCb(`[REFERENCE] Using external reference subtitle: "${resolvedRefSubPath}"`)
+    } else if (
+      params.referenceType === 'embedded-sub' &&
+      params.referenceSubTrackIndex !== undefined &&
+      params.referenceSubTrackIndex !== null
+    ) {
+      statusCb('Extracting embedded reference subtitle track...')
+      progressCb(2, 'Extracting embedded reference subtitle track...')
+      const probeRes = await probeVideoFile(params.video)
+      const track = probeRes.subtitleTracks.find((t) => t.index === params.referenceSubTrackIndex)
+      if (!track || !track.isText) {
+        logCb(`[ERROR] Embedded subtitle track #${params.referenceSubTrackIndex} not found or not text-based.`)
+        statusCb('Failed: Embedded reference subtitle unavailable')
+        event.sender.send('sync:event', { type: 'done', success: false, score: null })
+        return { success: false, error: 'Embedded reference subtitle track unavailable' }
+      }
+      const extractRes = await extractSingleSubtitleTrack(
+        { videoPath: params.video, track, cleanTags: true, isTemporary: true },
+        logCb
+      )
+      if (!extractRes.success || !extractRes.outputPath || !fs.existsSync(extractRes.outputPath)) {
+        logCb(`[ERROR] Failed to extract embedded reference subtitle: ${extractRes.error || 'Unknown error'}`)
+        statusCb('Failed: Could not extract reference subtitle')
+        event.sender.send('sync:event', { type: 'done', success: false, score: null })
+        return { success: false, error: extractRes.error || 'Failed to extract reference subtitle' }
+      }
+      tempExtractedRefPath = extractRes.outputPath
+      resolvedRefSubPath = extractRes.outputPath
+      logCb(`[REFERENCE] Extracted embedded subtitle track #${track.index} (${track.language}) for .srt -> .srt alignment.`)
+    }
+
+    let tempTrimmedSubPath: string | null = null
+
+    let effectiveSubPath = params.sub
+    if (params.skipIntroRecap && params.sub.toLowerCase().endsWith('.srt')) {
+      try {
+        const rawSub = fs.readFileSync(params.sub, 'utf-8')
+        const detectedRecap = detectLeadingRecap(parseSrt(rawSub))
+        if (detectedRecap) {
+          const candidateTrimmed = join(app.getPath('temp'), `subsync_norecap_${Date.now()}.srt`)
+          if (createRecapTrimmedSrt(params.sub, candidateTrimmed, detectedRecap.cueCount)) {
+            tempTrimmedSubPath = candidateTrimmed
+            effectiveSubPath = candidateTrimmed
+            logCb(`[RECAP] Skipped leading intro recap (Cues 1-${detectedRecap.cueCount}, ends ${detectedRecap.endTimeStr}) per user option.`)
+          }
+        }
+      } catch {}
+    }
+
     const currentEngine = new SyncEngine(logCb, statusCb, progressCb)
     activeSyncEngine = currentEngine
+    const engineParams = {
+      ...params,
+      sub: effectiveSubPath,
+      referenceSubPath: resolvedRefSubPath
+    }
 
     try {
       let result: { success: boolean; score: number | null }
       if (params.mode === 'Smart') {
-        result = await currentEngine.runSmart(params)
+        result = await currentEngine.runSmart(engineParams)
       } else if (params.mode === 'Split sync') {
-        result = await currentEngine.runSplit(params)
+        result = await currentEngine.runSplit(engineParams)
       } else {
-        result = await currentEngine.runStandard(params)
+        result = await currentEngine.runStandard(engineParams)
       }
 
       if (currentEngine.isCancelled() || (activeSyncEngine && activeSyncEngine.isCancelled())) {
@@ -866,6 +1003,17 @@ app.whenReady().then(() => {
         activeSyncEngine = null
       }
       return { success: false }
+    } finally {
+      if (tempExtractedRefPath && fs.existsSync(tempExtractedRefPath)) {
+        try {
+          fs.unlinkSync(tempExtractedRefPath)
+        } catch (e) {}
+      }
+      if (tempTrimmedSubPath && fs.existsSync(tempTrimmedSubPath)) {
+        try {
+          fs.unlinkSync(tempTrimmedSubPath)
+        } catch (e) {}
+      }
     }
   })
 

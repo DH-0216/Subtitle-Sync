@@ -20,6 +20,7 @@ import { SyncMode } from '../components/Step3Sync'
 import { useSettingsStore, useLogStore, useUIStore } from '../store'
 
 export type BatchSyncMode = 'Best Match' | 'Standard' | 'Smart' | 'Split sync'
+export type BatchSyncReferenceMode = 'audio' | 'embedded-sub'
 export type BatchOperationType = 'sync' | 'extract' | 'generate' | 'translate'
 export type BatchItemStatus = 'pending' | 'processing' | 'completed' | 'failed' | 'cancelled'
 
@@ -90,6 +91,37 @@ export function useBatchWorkflow(options: UseBatchWorkflowOptions = {}) {
     setSyncModeState(mode)
     try {
       localStorage.setItem('batch_sync_mode', mode)
+    } catch {}
+  }, [])
+
+  const [syncReferenceMode, setSyncReferenceModeState] = useState<BatchSyncReferenceMode>(() => {
+    try {
+      const saved = localStorage.getItem('batch_sync_reference_mode')
+      if (saved === 'audio' || saved === 'embedded-sub') {
+        return saved
+      }
+    } catch {}
+    return 'audio'
+  })
+
+  const setSyncReferenceMode = useCallback((mode: BatchSyncReferenceMode) => {
+    setSyncReferenceModeState(mode)
+    try {
+      localStorage.setItem('batch_sync_reference_mode', mode)
+    } catch {}
+  }, [])
+
+  const [skipIntroRecap, setSkipIntroRecapState] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('batch_skip_intro_recap') === 'true'
+    } catch {}
+    return false
+  })
+
+  const setSkipIntroRecap = useCallback((skip: boolean) => {
+    setSkipIntroRecapState(skip)
+    try {
+      localStorage.setItem('batch_skip_intro_recap', String(skip))
     } catch {}
   }, [])
   const [whisperModelQuality, setWhisperModelQuality] = useState('base')
@@ -1070,11 +1102,45 @@ export function useBatchWorkflow(options: UseBatchWorkflowOptions = {}) {
 
           if (cancelRequestedRef.current) break
 
+          let referenceType: 'audio' | 'embedded-sub' = 'audio'
+          let referenceSubTrackIndex: number | null = null
+
+          if (syncReferenceMode === 'embedded-sub' && window.api?.engine?.probe) {
+            try {
+              const probeRes = await window.api.engine.probe(video)
+              const textTracks = (probeRes?.subtitleTracks || []).filter((t) => t.isText)
+              if (textTracks.length > 0) {
+                const chosen =
+                  textTracks.find((t) => /^(en|eng)$/i.test(t.language)) ||
+                  textTracks.find((t) => t.isDefault) ||
+                  textTracks[0]
+                referenceType = 'embedded-sub'
+                referenceSubTrackIndex = chosen.index
+                addLog(
+                  `[BATCH SYNC] "${currentItem.name}": Using embedded reference subtitle track #${chosen.index} (${chosen.language})`
+                )
+              } else {
+                addLog(
+                  `[BATCH SYNC] "${currentItem.name}": No embedded text subtitle track found; falling back to video audio track.`
+                )
+              }
+            } catch {
+              addLog(
+                `[BATCH SYNC] "${currentItem.name}": Probe failed for embedded subtitle check; falling back to video audio track.`
+              )
+            }
+          }
+
+          if (cancelRequestedRef.current) break
+
           result = await window.api.engine.startSync({
             video,
             sub,
             out: outPath,
-            mode: effectiveSyncMode
+            mode: effectiveSyncMode,
+            referenceType,
+            referenceSubTrackIndex,
+            skipIntroRecap
           })
 
           if (cancelRequestedRef.current || result?.cancelled) {
@@ -1501,6 +1567,8 @@ export function useBatchWorkflow(options: UseBatchWorkflowOptions = {}) {
     notifyJobComplete,
     onOpenSettingsAiTab,
     syncMode,
+    syncReferenceMode,
+    skipIntroRecap,
     translateFormat,
     translateLanguage,
     preferredTrackLang,
@@ -1542,6 +1610,10 @@ export function useBatchWorkflow(options: UseBatchWorkflowOptions = {}) {
     activeItemId,
     syncMode,
     setSyncMode,
+    syncReferenceMode,
+    setSyncReferenceMode,
+    skipIntroRecap,
+    setSkipIntroRecap,
     whisperModelQuality,
     setWhisperModelQuality,
     generateLanguage,

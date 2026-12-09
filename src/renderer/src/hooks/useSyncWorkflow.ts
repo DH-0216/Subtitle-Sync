@@ -8,7 +8,7 @@ import {
   getFileName
 } from '@shared/fileSanitizer'
 import { SubtitleItem } from '../components/Step2Subtitles'
-import { SyncMode } from '../components/Step3Sync'
+import { SyncMode, SyncReferenceType } from '../components/Step3Sync'
 import { useMediaStore, useLogStore, useSettingsStore } from '../store'
 
 interface UseSyncWorkflowOptions {
@@ -41,6 +41,10 @@ export function useSyncWorkflow(options: UseSyncWorkflowOptions = {}) {
   const [statusMessage, setStatusMessage] = useState('')
   const [lastOutputDir, setLastOutputDir] = useState<string | null>(null)
   const [lastOutputFile, setLastOutputFile] = useState<string | null>(null)
+  const [referenceType, setReferenceType] = useState<SyncReferenceType>('audio')
+  const [referenceSubTrackIndex, setReferenceSubTrackIndex] = useState<number | null>(null)
+  const [referenceSubPath, setReferenceSubPath] = useState<string | null>(null)
+  const [skipIntroRecap, setSkipIntroRecap] = useState(false)
 
   const syncCancelledRef = useRef(false)
   const currentSubIndexRef = useRef(0)
@@ -49,6 +53,30 @@ export function useSyncWorkflow(options: UseSyncWorkflowOptions = {}) {
   useEffect(() => {
     isSyncingRef.current = isSyncing
   }, [isSyncing])
+
+  // Keep embedded reference subtitle track valid when video/tracks change
+  useEffect(() => {
+    const textTracks = mediaStore.subtitleTracks.filter((t) => t.isText)
+    if (textTracks.length === 0) {
+      setReferenceSubTrackIndex(null)
+      if (referenceType === 'embedded-sub') {
+        setReferenceType('audio')
+      }
+    } else if (
+      referenceSubTrackIndex === null ||
+      !textTracks.some((t) => t.index === referenceSubTrackIndex)
+    ) {
+      setReferenceSubTrackIndex(textTracks[0].index)
+    }
+  }, [videoPath, mediaStore.subtitleTracks, referenceType, referenceSubTrackIndex])
+
+  const handleBrowseReferenceSub = useCallback(async () => {
+    const files = await window.api.dialog.openSubtitles()
+    if (files && files.length > 0) {
+      setReferenceSubPath(files[0])
+      setReferenceType('external-sub')
+    }
+  }, [])
 
   const handleClearSubtitleError = useCallback(() => {
     setSubtitleError(null)
@@ -205,6 +233,10 @@ export function useSyncWorkflow(options: UseSyncWorkflowOptions = {}) {
 
   const handleStartSync = useCallback(async () => {
     if (!videoPath || subtitles.length === 0) return
+    if (referenceType === 'external-sub' && !referenceSubPath) {
+      toast.error('Please select a reference .srt file first.')
+      return
+    }
 
     syncCancelledRef.current = false
     setIsSyncing(true)
@@ -213,6 +245,13 @@ export function useSyncWorkflow(options: UseSyncWorkflowOptions = {}) {
     setLastOutputFile(null)
     addLog(`=== Starting ${syncMode} synchronization session ===`)
     addLog(`Movie: ${videoPath}`)
+    if (referenceType === 'embedded-sub') {
+      addLog(`Reference Source: Embedded subtitle track #${referenceSubTrackIndex ?? 0}`)
+    } else if (referenceType === 'external-sub' && referenceSubPath) {
+      addLog(`Reference Source: External subtitle (${referenceSubPath})`)
+    } else {
+      addLog(`Reference Source: Video audio track #${selectedTrack ?? 0}`)
+    }
     addLog(`Total Subtitles: ${subtitles.length}`)
     setStatusMessage(`Preparing ${syncMode} synchronization...`)
 
@@ -232,7 +271,11 @@ export function useSyncWorkflow(options: UseSyncWorkflowOptions = {}) {
         sub: sub.path,
         out: outPath,
         mode: syncMode,
-        trackIndex: selectedTrack
+        trackIndex: selectedTrack,
+        referenceType,
+        referenceSubTrackIndex,
+        referenceSubPath,
+        skipIntroRecap
       })
       if (syncCancelledRef.current || res?.cancelled) {
         syncCancelledRef.current = true
@@ -275,7 +318,7 @@ export function useSyncWorkflow(options: UseSyncWorkflowOptions = {}) {
       setStatusMessage('Synchronization failed.')
       toast.error('Synchronization failed. Please check logs or try another sync mode.', { duration: 4000 })
     }
-  }, [addLog, notifyJobComplete, selectedTrack, subtitles, syncMode, videoPath])
+  }, [addLog, notifyJobComplete, referenceSubPath, referenceSubTrackIndex, referenceType, selectedTrack, skipIntroRecap, subtitles, syncMode, videoPath])
 
   const handleCancelSync = useCallback(async () => {
     syncCancelledRef.current = true
@@ -293,6 +336,7 @@ export function useSyncWorkflow(options: UseSyncWorkflowOptions = {}) {
 
   const resetSyncState = useCallback(() => {
     setUserSelectedMode(false)
+    setSkipIntroRecap(false)
     setProgress(0)
     setStatusMessage('')
     setLastOutputDir(null)
@@ -320,6 +364,15 @@ export function useSyncWorkflow(options: UseSyncWorkflowOptions = {}) {
     setLastOutputDir,
     lastOutputFile,
     setLastOutputFile,
+    referenceType,
+    setReferenceType,
+    referenceSubTrackIndex,
+    setReferenceSubTrackIndex,
+    referenceSubPath,
+    setReferenceSubPath,
+    handleBrowseReferenceSub,
+    skipIntroRecap,
+    setSkipIntroRecap,
     isSyncingRef,
     syncCancelledRef,
     handleAddSubtitles,
