@@ -6,8 +6,8 @@ import { spawn, ChildProcess } from 'child_process'
 import * as fs from 'fs'
 import * as os from 'os'
 import { join, dirname } from 'path'
-import { getFfsubsyncPath, getFfmpegPath, killProcessTree } from './media'
-import { sanitizeOutputSrt } from './srtTools'
+import { getFfsubsyncPath, getFfmpegPath, killProcessTree, probeVideoFile } from './media'
+import { sanitizeOutputSrt, parseSrt, writeSrt, tagSrtCuesForSplit, repairSplitOutputWithTags } from './srtTools'
 
 export interface SyncOptions {
   video: string
@@ -25,12 +25,18 @@ export type ProgressCallback = (percent: number, message?: string) => void
 
 const SCORE_REGEX = /score\D{0,6}(-?\d+(?:\.\d+)?)/i
 const PERCENT_REGEX = /(?:^|\D)(\d{1,3})%(?:\D|$)/
+const SPLIT_SEG_REGEX = /(\d+)\s+cue\(s\)\s+offset\s+(-?\d+(?:\.\d+)?)s/i
+
+export interface SplitSegmentInfo {
+  cues: number
+  offsetSec: number
+}
 
 export class SyncEngine {
   private currentProc: ChildProcess | null = null
   private cancelled = false
   private currentOut: string | null = null
-  private pendingPassResolve: ((val: { code: number; score: number | null }) => void) | null = null
+  private pendingPassResolve: ((val: { code: number; score: number | null; splitSegments: SplitSegmentInfo[] }) => void) | null = null
 
   constructor(
     private onLog: LogCallback,
@@ -48,7 +54,7 @@ export class SyncEngine {
     if (this.pendingPassResolve) {
       const res = this.pendingPassResolve
       this.pendingPassResolve = null
-      res({ code: -1, score: null })
+      res({ code: -1, score: null, splitSegments: [] })
     }
     // Delete any partial output file if it was created on disk
     if (this.currentOut && fs.existsSync(this.currentOut)) {
@@ -76,10 +82,10 @@ export class SyncEngine {
     out: string,
     extra: string[] = [],
     onPassProgress?: (pct: number) => void
-  ): Promise<{ code: number; score: number | null }> {
+  ): Promise<{ code: number; score: number | null; splitSegments: SplitSegmentInfo[] }> {
     return new Promise((resolve) => {
       if (this.cancelled) {
-        resolve({ code: -1, score: null })
+        resolve({ code: -1, score: null, splitSegments: [] })
         return
       }
 
@@ -110,6 +116,7 @@ export class SyncEngine {
 
       let score: number | null = null
       let estimatedProgress = 10
+      const splitSegments: SplitSegmentInfo[] = []
 
       const handleOutputChunk = (d: Buffer) => {
         if (this.cancelled) return
@@ -152,6 +159,15 @@ export class SyncEngine {
             estimatedProgress = Math.max(estimatedProgress, 95)
             onPassProgress?.(estimatedProgress)
           }
+
+          const segMatch = trimmed.match(SPLIT_SEG_REGEX)
+          if (segMatch) {
+            const cues = parseInt(segMatch[1], 10)
+            const offsetSec = parseFloat(segMatch[2])
+            if (!isNaN(cues) && !isNaN(offsetSec)) {
+              splitSegments.push({ cues, offsetSec })
+            }
+          }
         }
       }
 
@@ -168,7 +184,7 @@ export class SyncEngine {
           if (exitCode === 0) {
             onPassProgress?.(100)
           }
-          resolve({ code: exitCode, score })
+          resolve({ code: exitCode, score, splitSegments })
         }
       })
 
@@ -179,7 +195,7 @@ export class SyncEngine {
         if (this.pendingPassResolve === resolve) {
           this.pendingPassResolve = null
           this.onLog(`[ERROR] Failed to launch ffsubsync: ${err.message}`)
-          resolve({ code: 1, score: null })
+          resolve({ code: 1, score: null, splitSegments: [] })
         }
       })
     })
@@ -329,77 +345,365 @@ export class SyncEngine {
   }
 
   /**
-   * 3. Split Sync: Alass-style piecewise alignment for commercial breaks & extended/director's cuts
+   * Extract a 16kHz mono WAV from a video audio stream into our temp directory.
+   * For 5.1/7.1 surround tracks, prioritizes the Center dialogue channel so music/SFX
+   * do not drown out speech detection; falls back to standard mono downmix if needed.
+   */
+  private async extractDialogueAudioWav(
+    video: string,
+    trackIndex: number | null | undefined,
+    channels: number,
+    outWavPath: string
+  ): Promise<boolean> {
+    const runFfmpeg = (useCenterPan: boolean): Promise<boolean> =>
+      new Promise((resolve) => {
+        if (this.cancelled) {
+          resolve(false)
+          return
+        }
+        const ffmpeg = getFfmpegPath()
+        const mapStream = trackIndex !== undefined && trackIndex !== null ? `0:a:${trackIndex}` : '0:a:0'
+        const args = ['-y', '-i', video, '-map', mapStream, '-vn', '-ar', '16000']
+        if (useCenterPan) {
+          args.push('-af', 'pan=mono|c0=0.7*FC+0.3*FL+0.3*FR')
+        } else {
+          args.push('-ac', '1')
+        }
+        args.push('-f', 'wav', outWavPath)
+
+        const proc = spawn(ffmpeg, args, {
+          windowsHide: true,
+          cwd: dirname(ffmpeg)
+        })
+        this.currentProc = proc
+
+        proc.on('close', (code) => {
+          if (this.currentProc === proc) {
+            this.currentProc = null
+          }
+          resolve(!this.cancelled && code === 0 && fs.existsSync(outWavPath) && fs.statSync(outWavPath).size > 44)
+        })
+
+        proc.on('error', () => {
+          if (this.currentProc === proc) {
+            this.currentProc = null
+          }
+          resolve(false)
+        })
+      })
+
+    if (channels >= 5) {
+      const ok = await runFfmpeg(true)
+      if (ok || this.cancelled) return ok
+    }
+    return runFfmpeg(false)
+  }
+
+  /**
+   * 3. Split Sync: Multi-Candidate Global Anchor + Dynamic Piecewise Split + Monotonic Repair.
    */
   public async runSplit(options: SyncOptions): Promise<{ success: boolean; score: number | null }> {
     this.currentOut = options.out
+    const isRefSub = Boolean(options.referenceSubPath)
     const referenceInput = options.referenceSubPath || options.video
     this.onStatus(
-      options.referenceSubPath
-        ? 'Running Split Sync (reference subtitle piecewise alignment)...'
-        : 'Running Split Sync (piecewise cut alignment)...'
+      isRefSub
+        ? 'Running Split Sync (global anchor + reference subtitle cuts)...'
+        : 'Running Split Sync (dialogue extraction + piecewise cut alignment)...'
     )
-    this.onProgress(5, 'Initializing piecewise alignment engine...')
+    this.onProgress(5, isRefSub ? 'Pass 1/2: Finding global alignment anchor...' : 'Preparing dialogue audio...')
 
-    const extra: string[] = ['--split-penalty', '7', '--max-offset-seconds', '900']
+    const tempDir = fs.mkdtempSync(join(os.tmpdir(), 'subsync_split_'))
+    const pass1Out = join(tempDir, 'pass1.srt')
+    const pass2In = join(tempDir, 'pass2_in.srt')
+    const pass2Out = join(tempDir, 'pass2_out.srt')
+    const wavPath = join(tempDir, 'ref_audio.wav')
+    const autoNpzPath = join(tempDir, 'ref_audio.npz')
+    const webrtcNpzPath = join(tempDir, 'ref_webrtc.npz')
+    const auditokNpzPath = join(tempDir, 'ref_auditok.npz')
 
-    if (!options.referenceSubPath && options.trackIndex !== undefined && options.trackIndex !== null) {
-      extra.push('--reference-stream', `0:a:${options.trackIndex}`)
-    }
-    if (options.subFps) {
-      extra.push('--sub-fps', String(options.subFps))
-    }
+    try {
+      let refDurationSec: number | null = null
+      let audioRefInput = referenceInput
+      let audioRefIsWav = false
+      let pass2RefInput = referenceInput
+      let winningVad: 'webrtc' | 'auditok' = 'webrtc'
 
-    const { code, score } = await this.runSinglePass(
-      referenceInput,
-      options.sub,
-      options.out,
-      extra,
-      (passPct) => {
-        if (options.referenceSubPath) {
-          const pct = Math.min(95, Math.max(5, passPct))
-          const label =
-            pct >= 95
-              ? `Split Sync: Finalizing output (${pct}%)...`
-              : pct >= 88
-              ? `Split Sync: Computing alignments (${pct}%)...`
-              : `Split Sync: Parsing subtitles (${pct}%)...`
-          this.onProgress(pct, label)
-          return
+      if (isRefSub && options.referenceSubPath && fs.existsSync(options.referenceSubPath)) {
+        try {
+          const refCues = parseSrt(fs.readFileSync(options.referenceSubPath, 'utf-8'))
+          if (refCues.length > 0) {
+            refDurationSec = refCues[refCues.length - 1].endMs / 1000
+          }
+        } catch {}
+      } else if (!isRefSub && options.video) {
+        let trackChannels = 2
+        try {
+          const probeRes = await probeVideoFile(options.video)
+          refDurationSec = probeRes.details.durationSec
+          const targetTrackIdx = options.trackIndex ?? 0
+          const trackInfo = probeRes.tracks.find((t) => t.index === targetTrackIdx) || probeRes.tracks[0]
+          if (trackInfo?.channels) {
+            trackChannels = trackInfo.channels
+          }
+        } catch {}
+
+        this.onLog(
+          `[SPLIT] Extracting mono dialogue audio (${trackChannels >= 5 ? 'center-boosted surround' : 'standard'})...`
+        )
+        const extracted = await this.extractDialogueAudioWav(options.video, options.trackIndex, trackChannels, wavPath)
+        if (this.cancelled) {
+          return { success: false, score: null }
         }
-
-        // Scale ffsubsync audio/VAD tqdm progress (0-100%) into 5-80%; alignment solve stays at 85% until exit
-        if (passPct < 100) {
-          const vadScaled = Math.min(80, Math.max(5, Math.round(5 + (passPct / 100) * 75)))
-          this.onProgress(vadScaled, `Split Sync: Analyzing audio & speech (${vadScaled}%)...`)
-        } else {
-          this.onProgress(85, 'Split Sync: Computing piecewise alignments (85%)...')
+        if (extracted) {
+          audioRefInput = wavPath
+          audioRefIsWav = true
+          pass2RefInput = wavPath
         }
       }
-    )
 
-    if (this.cancelled || code !== 0) {
-      if (fs.existsSync(options.out)) {
+      const buildBaseExtra = (useRefStream: boolean, serialize: boolean): string[] => {
+        const extra = ['--max-offset-seconds', '900']
+        if (useRefStream && !isRefSub && !audioRefIsWav && options.trackIndex !== undefined && options.trackIndex !== null) {
+          extra.push('--reference-stream', `0:a:${options.trackIndex}`)
+        }
+        if (options.subFps) {
+          extra.push('--sub-fps', String(options.subFps))
+        }
+        if (serialize) {
+          extra.push('--serialize-speech')
+        }
+        return extra
+      }
+
+      // Pass 1A: Base global anchor (WebRTC VAD for audio, or direct .srt)
+      this.onStatus('Split Sync Pass 1/2: Finding global anchor...')
+      this.onLog('--- Split Sync Pass 1/2: Global Anchor ---')
+      const baseOut = join(tempDir, 'p1_base.srt')
+      const baseRes = await this.runSinglePass(
+        audioRefInput,
+        options.sub,
+        baseOut,
+        buildBaseExtra(true, audioRefIsWav),
+        (passPct) => {
+          const maxPct = isRefSub ? 32 : 28
+          const scaled = Math.min(maxPct, Math.max(10, Math.round(10 + (passPct / 100) * (maxPct - 10))))
+          this.onProgress(scaled, `Split Sync: Global anchor (${scaled}%)...`)
+        }
+      )
+
+      if (this.cancelled) {
+        return { success: false, score: null }
+      }
+
+      let bestScore = -Infinity
+      let bestP1File: string | null = null
+      if (baseRes.code === 0 && fs.existsSync(baseOut) && fs.statSync(baseOut).size > 0) {
+        bestScore = baseRes.score ?? 0
+        bestP1File = baseOut
+      }
+
+      if (audioRefIsWav && fs.existsSync(autoNpzPath)) {
+        fs.copyFileSync(autoNpzPath, webrtcNpzPath)
+        fs.unlinkSync(autoNpzPath)
+        pass2RefInput = webrtcNpzPath
+      }
+
+      // Pass 1B: Score-gated speed drift check (--gss) on serialized .npz or .srt
+      const gssRef = !isRefSub && fs.existsSync(webrtcNpzPath) ? webrtcNpzPath : audioRefInput
+      const gssOut = join(tempDir, 'p1_gss.srt')
+      const gssExtra = buildBaseExtra(gssRef === options.video, false)
+      gssExtra.push('--gss')
+      this.onLog('--- Split Sync Pass 1B: Speed drift check (--gss) ---')
+      const gssRes = await this.runSinglePass(gssRef, options.sub, gssOut, gssExtra, (passPct) => {
+        const basePct = isRefSub ? 32 : 28
+        const span = isRefSub ? 16 : 10
+        const scaled = Math.min(basePct + span, Math.round(basePct + (passPct / 100) * span))
+        this.onProgress(scaled, `Split Sync: Checking speed drift (${scaled}%)...`)
+      })
+
+      if (this.cancelled) {
+        return { success: false, score: null }
+      }
+
+      if (
+        gssRes.code === 0 &&
+        fs.existsSync(gssOut) &&
+        fs.statSync(gssOut).size > 0 &&
+        (gssRes.score ?? 0) > (bestP1File ? bestScore * 1.03 : -Infinity)
+      ) {
+        bestScore = gssRes.score ?? 0
+        bestP1File = gssOut
+        this.onLog(`[SPLIT] Speed drift correction improved score (${bestScore.toFixed(1)}) — using --gss anchor.`)
+      }
+
+      // Pass 1C (Video Audio only): Auditok VAD fallback/comparison for noisy or music-heavy tracks
+      if (!isRefSub && !this.cancelled) {
+        const auditokOut = join(tempDir, 'p1_auditok.srt')
+        const auditokExtra = buildBaseExtra(true, audioRefIsWav)
+        auditokExtra.push('--vad', 'auditok')
+        this.onLog('--- Split Sync Pass 1C: Auditok speech detector check ---')
+        const auditokRes = await this.runSinglePass(
+          audioRefInput,
+          options.sub,
+          auditokOut,
+          auditokExtra,
+          (passPct) => {
+            const scaled = Math.min(48, Math.max(38, Math.round(38 + (passPct / 100) * 10)))
+            this.onProgress(scaled, `Split Sync: Testing Auditok VAD (${scaled}%)...`)
+          }
+        )
+
+        if (this.cancelled) {
+          return { success: false, score: null }
+        }
+
+        if (audioRefIsWav && fs.existsSync(autoNpzPath)) {
+          fs.copyFileSync(autoNpzPath, auditokNpzPath)
+          fs.unlinkSync(autoNpzPath)
+        }
+
+        if (
+          auditokRes.code === 0 &&
+          fs.existsSync(auditokOut) &&
+          fs.statSync(auditokOut).size > 0 &&
+          (auditokRes.score ?? 0) > bestScore
+        ) {
+          bestScore = auditokRes.score ?? 0
+          bestP1File = auditokOut
+          winningVad = 'auditok'
+          if (fs.existsSync(auditokNpzPath)) {
+            pass2RefInput = auditokNpzPath
+          }
+          this.onLog(`[SPLIT] Auditok VAD scored higher (${bestScore.toFixed(1)}) — using Auditok speech map.`)
+        }
+      }
+
+      if (!bestP1File || !fs.existsSync(bestP1File)) {
+        this.onLog('[ERROR] Split Sync Pass 1 (global anchor) failed to produce output.')
+        return { success: false, score: null }
+      }
+      fs.copyFileSync(bestP1File, pass1Out)
+
+      const pass1Cues = parseSrt(fs.readFileSync(pass1Out, 'utf-8'))
+      if (pass1Cues.length === 0) {
+        this.onLog('[ERROR] Split Sync Pass 1 produced no valid subtitle cues.')
+        return { success: false, score: null }
+      }
+
+      // Compute dynamic Pass 2 search window from reference vs. Pass-1 subtitle runtime difference
+      let dynamicMaxOffsetSec = 180
+      try {
+        const pass1DurationSec = pass1Cues[pass1Cues.length - 1].endMs / 1000
+        if (refDurationSec !== null && refDurationSec > 0) {
+          const diffSec = Math.abs(refDurationSec - pass1DurationSec)
+          dynamicMaxOffsetSec = Math.min(600, Math.max(180, Math.ceil(diffSec + 120)))
+        }
+      } catch {}
+
+      this.onLog(`[SPLIT] Dynamic Pass 2 cut search window: ±${dynamicMaxOffsetSec}s`)
+
+      // Pass 2: Piecewise split (--split-penalty 10 --no-fix-framerate) with [#idx] cue tracking
+      const taggedInput = tagSrtCuesForSplit(pass1Cues)
+      fs.writeFileSync(pass2In, writeSrt(taggedInput), 'utf-8')
+
+      const pass2UsingNpz = !isRefSub && (pass2RefInput === webrtcNpzPath || pass2RefInput === auditokNpzPath)
+      const buildPass2Extra = (maxOffSec: number): string[] => {
+        const extra = ['--split-penalty', '10', '--max-offset-seconds', String(maxOffSec), '--no-fix-framerate']
+        if (!isRefSub && !pass2UsingNpz) {
+          if (!audioRefIsWav && options.trackIndex !== undefined && options.trackIndex !== null) {
+            extra.push('--reference-stream', `0:a:${options.trackIndex}`)
+          }
+          if (winningVad === 'auditok') {
+            extra.push('--vad', 'auditok')
+          }
+        }
+        return extra
+      }
+
+      this.onStatus('Split Sync: Aligning scene & commercial cuts...')
+      this.onLog('\n--- Split Sync Pass 2/2: Piecewise Cut Alignment ---')
+      let activePass2Out = pass2Out
+      let pass2Res = await this.runSinglePass(
+        pass2RefInput,
+        pass2In,
+        pass2Out,
+        buildPass2Extra(dynamicMaxOffsetSec),
+        (passPct) => {
+          const scaled = Math.min(92, Math.max(50, Math.round(50 + (passPct / 100) * 42)))
+          this.onProgress(scaled, `Split Sync: Aligning cuts (${scaled}%)...`)
+        }
+      )
+
+      if (this.cancelled) {
+        return { success: false, score: null }
+      }
+
+      // If a large Act (>= 50 cues) hit the dynamic search ceiling, retry once with ±600s
+      const hitCeiling =
+        dynamicMaxOffsetSec < 600 &&
+        pass2Res.code === 0 &&
+        pass2Res.splitSegments.some(
+          (seg) => seg.cues >= 50 && Math.abs(seg.offsetSec) >= dynamicMaxOffsetSec - 5
+        )
+      if (hitCeiling) {
+        const retryMaxOffsetSec = 600
+        const pass2RetryOut = join(tempDir, 'pass2_retry_out.srt')
+        this.onLog(
+          `[SPLIT] Large Act hit ±${dynamicMaxOffsetSec}s search ceiling — retrying with ±${retryMaxOffsetSec}s...`
+        )
+        this.onStatus('Split Sync: Expanding cut search window...')
+        const retryRes = await this.runSinglePass(
+          pass2RefInput,
+          pass2In,
+          pass2RetryOut,
+          buildPass2Extra(retryMaxOffsetSec),
+          (passPct) => {
+            const scaled = Math.min(96, Math.max(92, Math.round(92 + (passPct / 100) * 4)))
+            this.onProgress(scaled, `Split Sync: Expanding cut search (${scaled}%)...`)
+          }
+        )
+        if (!this.cancelled && retryRes.code === 0 && fs.existsSync(pass2RetryOut) && fs.statSync(pass2RetryOut).size > 0) {
+          pass2Res = retryRes
+          activePass2Out = pass2RetryOut
+        }
+      }
+
+      if (this.cancelled) {
+        return { success: false, score: null }
+      }
+
+      if (pass2Res.code === 0 && fs.existsSync(activePass2Out) && fs.statSync(activePass2Out).size > 0) {
+        const pass2RawCues = parseSrt(fs.readFileSync(activePass2Out, 'utf-8'))
+        if (pass2RawCues.length > 0) {
+          const { cues: repairedCues, fixedCount } = repairSplitOutputWithTags(pass1Cues, pass2RawCues)
+          if (fixedCount > 0) {
+            this.onLog(
+              `[SPLIT-REPAIR] Preserved chronological order for ${fixedCount} unmatched/jumped cue(s).`
+            )
+          }
+          fs.writeFileSync(options.out, writeSrt(repairedCues), 'utf-8')
+          sanitizeOutputSrt(options.out)
+          this.onProgress(100, 'Split sync complete!')
+          return { success: true, score: pass2Res.score ?? bestScore }
+        }
+      }
+
+      // Safe fallback to Pass 1 if Pass 2 failed or returned empty
+      this.onLog('[SPLIT] Pass 2 produced no cuts — using Pass 1 global alignment.')
+      fs.copyFileSync(pass1Out, options.out)
+      sanitizeOutputSrt(options.out)
+      this.onProgress(100, 'Split sync complete!')
+      return { success: true, score: bestScore > -Infinity ? bestScore : null }
+    } finally {
+      try {
+        fs.rmSync(tempDir, { recursive: true, force: true })
+      } catch (e) {}
+      if (this.cancelled && fs.existsSync(options.out)) {
         try {
           fs.unlinkSync(options.out)
         } catch (e) {}
       }
-      return { success: false, score: null }
     }
-
-    if (!fs.existsSync(options.out) || fs.statSync(options.out).size === 0) {
-      this.onLog(`[ERROR] Split Sync finished without generating output file: "${options.out}"`)
-      if (fs.existsSync(options.out)) {
-        try {
-          fs.unlinkSync(options.out)
-        } catch (e) {}
-      }
-      return { success: false, score: null }
-    }
-
-    sanitizeOutputSrt(options.out)
-
-    this.onProgress(100, 'Split sync complete!')
-    return { success: true, score }
   }
 }

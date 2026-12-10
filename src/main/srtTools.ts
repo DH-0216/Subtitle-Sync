@@ -266,6 +266,190 @@ export function sanitizeOutputSrt(filePath: string): boolean {
 }
 
 /**
+ * Tags each cue's text with its Pass-1 index `[#idx]` so Split Sync output
+ * (which ffsubsync sorts by timestamp) can be mapped back to exact original cue order.
+ */
+export function tagSrtCuesForSplit(cues: SrtCue[]): SrtCue[] {
+  return cues.map((c, idx) => ({
+    ...c,
+    index: idx + 1,
+    text: `[#${idx}] ${c.text}`
+  }))
+}
+
+/**
+ * Restores original chronological order from tagged Split Sync output and repairs
+ * any out-of-order / jumped cues (e.g. unmatched intro recaps or outros shifted
+ * backwards/forwards into the episode) using O(N log N) Weighted Cue-Level LNDS.
+ *
+ * Small runs (< 50 cues) whose offset jumped > 10s away from an adjacent large Act
+ * (>= 50 cues) are downweighted so a jumped outro/recap cannot steal cues from a
+ * real Act, while real cuts between large Acts never discard an entire Act.
+ */
+export function repairSplitOutputWithTags(
+  pass1Cues: SrtCue[],
+  pass2RawCues: SrtCue[]
+): { cues: SrtCue[]; fixedCount: number } {
+  if (pass1Cues.length === 0 || pass2RawCues.length === 0) {
+    return { cues: pass2RawCues, fixedCount: 0 }
+  }
+
+  const restored: (SrtCue | null)[] = new Array(pass1Cues.length).fill(null)
+  for (const c of pass2RawCues) {
+    const m = c.text.match(/^\[#(\d+)\]\s*([\s\S]*)$/)
+    if (!m) continue
+    const idx = parseInt(m[1], 10)
+    if (idx >= 0 && idx < pass1Cues.length) {
+      restored[idx] = {
+        index: idx + 1,
+        startMs: c.startMs,
+        endMs: c.endMs,
+        text: pass1Cues[idx].text
+      }
+    }
+  }
+
+  const entries: { p1: SrtCue; p2: SrtCue }[] = []
+  for (let i = 0; i < restored.length; i++) {
+    const p2 = restored[i]
+    if (p2) {
+      entries.push({ p1: pass1Cues[i], p2 })
+    }
+  }
+  const n = entries.length
+  if (n === 0) {
+    return { cues: pass2RawCues, fixedCount: 0 }
+  }
+
+  // 1. Group contiguous cues sharing a similar offset (+/-2500ms) into runs
+  interface OffsetRun {
+    startIdx: number
+    endIdx: number
+    count: number
+    offset: number
+  }
+  const runs: OffsetRun[] = []
+  for (let i = 0; i < n; i++) {
+    const off = entries[i].p2.startMs - entries[i].p1.startMs
+    const prevRun = runs[runs.length - 1]
+    if (prevRun && Math.abs(off - prevRun.offset) <= 2500) {
+      prevRun.endIdx = i
+      prevRun.count++
+    } else {
+      runs.push({ startIdx: i, endIdx: i, count: 1, offset: off })
+    }
+  }
+
+  // Downweight small (< 50 cues) runs that jumped > 30s away from an adjacent large Act (>= 50 cues)
+  const weights = new Array<number>(n).fill(1.0)
+  for (let r = 0; r < runs.length; r++) {
+    if (runs[r].count < 50) {
+      const prevLarge =
+        r > 0 && runs[r - 1].count >= 50 && Math.abs(runs[r].offset - runs[r - 1].offset) > 30_000
+      const nextLarge =
+        r + 1 < runs.length &&
+        runs[r + 1].count >= 50 &&
+        Math.abs(runs[r].offset - runs[r + 1].offset) > 30_000
+      if (prevLarge || nextLarge) {
+        for (let i = runs[r].startIdx; i <= runs[r].endIdx; i++) {
+          weights[i] = 0.2
+        }
+      }
+    }
+  }
+
+  // 2. O(N log N) Weighted LNDS over cue startMs via coordinate-compressed Fenwick tree
+  const sortedStarts = Array.from(new Set(entries.map((e) => e.p2.startMs))).sort((a, b) => a - b)
+  const rankMap = new Map<number, number>(sortedStarts.map((v, idx) => [v, idx + 1]))
+  const bitVal = new Array<number>(sortedStarts.length + 1).fill(0)
+  const bitIdx = new Array<number>(sortedStarts.length + 1).fill(-1)
+  const prev = new Array<number>(n).fill(-1)
+
+  const query = (r: number): [number, number] => {
+    let bestV = 0
+    let bestI = -1
+    for (; r > 0; r -= r & -r) {
+      if (bitVal[r] > bestV) {
+        bestV = bitVal[r]
+        bestI = bitIdx[r]
+      }
+    }
+    return [bestV, bestI]
+  }
+  const update = (r: number, val: number, idx: number) => {
+    for (; r < bitVal.length; r += r & -r) {
+      if (val > bitVal[r]) {
+        bitVal[r] = val
+        bitIdx[r] = idx
+      }
+    }
+  }
+
+  let globalBestV = 0
+  let globalBestI = -1
+  for (let i = 0; i < n; i++) {
+    const r = rankMap.get(entries[i].p2.startMs)!
+    const [bestPrevV, bestPrevI] = query(r)
+    const curV = bestPrevV + weights[i]
+    prev[i] = bestPrevI
+    update(r, curV, i)
+    if (curV > globalBestV) {
+      globalBestV = curV
+      globalBestI = i
+    }
+  }
+
+  const keep = new Set<number>()
+  for (let cur = globalBestI; cur !== -1; cur = prev[cur]) {
+    keep.add(cur)
+  }
+
+  // 3. Repair non-kept cues using the closer kept neighbor's offset, preserving strict order
+  const out: SrtCue[] = entries.map((e, idx) => ({ ...e.p2, index: idx + 1 }))
+  let fixedCount = 0
+
+  for (let i = 0; i < n; i++) {
+    if (keep.has(i)) continue
+
+    let prevIdx = i - 1
+    while (prevIdx >= 0 && !keep.has(prevIdx)) prevIdx--
+    let nextIdx = i + 1
+    while (nextIdx < n && !keep.has(nextIdx)) nextIdx++
+
+    let anchorOffset = 0
+    if (prevIdx >= 0 && nextIdx < n) {
+      const distP = Math.abs(entries[i].p1.startMs - entries[prevIdx].p1.startMs)
+      const distN = Math.abs(entries[nextIdx].p1.startMs - entries[i].p1.startMs)
+      const chosen = distP <= distN ? prevIdx : nextIdx
+      anchorOffset = entries[chosen].p2.startMs - entries[chosen].p1.startMs
+    } else if (prevIdx >= 0) {
+      anchorOffset = entries[prevIdx].p2.startMs - entries[prevIdx].p1.startMs
+    } else if (nextIdx < n) {
+      anchorOffset = entries[nextIdx].p2.startMs - entries[nextIdx].p1.startMs
+    }
+
+    const dur = Math.max(500, entries[i].p1.endMs - entries[i].p1.startMs)
+    let startMs = Math.max(0, Math.round(entries[i].p1.startMs + anchorOffset))
+    if (i > 0) {
+      startMs = Math.max(startMs, out[i - 1].startMs)
+    }
+    if (nextIdx < n) {
+      startMs = Math.min(startMs, entries[nextIdx].p2.startMs)
+    }
+
+    out[i] = {
+      index: i + 1,
+      startMs,
+      endMs: startMs + dur,
+      text: entries[i].p1.text
+    }
+    fixedCount++
+  }
+
+  return { cues: out, fixedCount }
+}
+
+/**
  * Removes runaway hallucination loops where Whisper repeats dialogue
  * due to background music, ambient sound, or 30-second window context carryover.
  */
