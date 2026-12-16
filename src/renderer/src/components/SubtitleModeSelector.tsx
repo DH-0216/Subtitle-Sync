@@ -1,8 +1,8 @@
 import React from "react";
-import { RefreshCw, Sparkles, FileUp, Languages, Layers } from "lucide-react";
 import { Badge } from "./common/Badge";
+import { FEATURES, SubtitleAction } from "../constants/features";
 
-export type SubtitleAction = "sync" | "extract" | "generate" | "translate" | "batch";
+export type { SubtitleAction };
 
 interface SubtitleModeSelectorProps {
   action: SubtitleAction;
@@ -14,43 +14,13 @@ export const SubtitleModeSelector: React.FC<SubtitleModeSelectorProps> = ({
   action,
   onSelectAction,
 }) => {
-  const features = [
-    {
-      id: "sync" as SubtitleAction,
-      title: "Synchronize Subtitle",
-      desc: "Align existing subtitle file (.srt) with movie audio",
-      icon: RefreshCw,
-      badge: null,
-    },
-    {
-      id: "extract" as SubtitleAction,
-      title: "Extract Subtitle",
-      desc: "Extract embedded tracks from MKV / MP4 containers",
-      icon: FileUp,
-      badge: null,
-    },
-    {
-      id: "translate" as SubtitleAction,
-      title: "Translate Subtitle",
-      desc: "Translate subtitle dialogue into other languages with AI",
-      icon: Languages,
-      badge: "BETA",
-    },
-    {
-      id: "generate" as SubtitleAction,
-      title: "Generate Subtitle",
-      desc: "Transcribe speech to text offline using Whisper AI",
-      icon: Sparkles,
-      badge: "BETA",
-    },
-    {
-      id: "batch" as SubtitleAction,
-      title: "Batch Process",
-      desc: "Queue multiple movies or TV series to sync, generate, or translate",
-      icon: Layers,
-      badge: "NEW",
-    },
-  ];
+  const features = FEATURES.map((feature) => ({
+    id: feature.id,
+    title: feature.label,
+    desc: feature.shortDesc,
+    icon: feature.icon,
+    badge: feature.badge,
+  }));
 
   return (
     <div className="grid grid-cols-1 md:grid-cols-3 gap-3">

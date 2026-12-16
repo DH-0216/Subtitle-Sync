@@ -3,6 +3,7 @@ import toast, { Toaster } from 'react-hot-toast'
 import { Header } from './components/Header'
 import { Footer } from './components/Footer'
 import { Sidebar } from './components/Sidebar'
+import { getFeatureConfig } from './constants/features'
 import { SubtitleAction } from './components/SubtitleModeSelector'
 import { SyncView, ExtractView, TranslateView, GenerateView, BatchView } from './views'
 import { ActivityConsole, LogEntry, LogCategory } from './components/ActivityConsole'
@@ -439,19 +440,7 @@ export default function App() {
           currentAction={subtitleAction}
           onSelectAction={(action) => {
             setSubtitleAction(action)
-            addLog(
-              `[WORKFLOW] Switched to: ${
-                action === 'sync'
-                  ? 'Synchronize Subtitle'
-                  : action === 'extract'
-                  ? 'Extract Subtitle'
-                  : action === 'generate'
-                  ? 'Generate Subtitle (Whisper AI)'
-                  : action === 'translate'
-                  ? 'Translate Subtitle (Cloud AI)'
-                  : 'Batch Process'
-              }`
-            )
+            addLog(`[WORKFLOW] Switched to: ${getFeatureConfig(action).logLabel}`)
           }}
           engineReady={engineReady}
           isOnline={isOnline}

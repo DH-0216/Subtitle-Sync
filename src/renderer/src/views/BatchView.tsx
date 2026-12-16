@@ -3,7 +3,6 @@ import {
   RefreshCw,
   FileDown,
   Sparkles,
-  Languages,
   FolderPlus,
   FilePlus,
   Play,
@@ -29,6 +28,7 @@ import { cleanPathString } from '@shared/fileSanitizer'
 import { WhisperModelItem } from '../components/Step2Generate'
 import { useBatchWorkflow } from '../hooks/useBatchWorkflow'
 import { useMediaStore, useSettingsStore, useUIStore, useWhisperStore } from '../store'
+import { BATCH_FEATURES } from '../constants/features'
 
 export interface BatchViewProps {
   workflow?: ReturnType<typeof useBatchWorkflow>
@@ -209,70 +209,31 @@ export const BatchView: React.FC<BatchViewProps> = (props) => {
       <div className="bg-app-card border border-app-card-border rounded-xl p-3 shadow-xs transition-colors">
         <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 min-w-0">
           <div className="flex items-center gap-1 p-1 bg-app-card-inner border border-app-card-inner-border rounded-lg shrink-0">
-            <button
-              type="button"
-              disabled={isProcessing}
-              onClick={() => setBatchMode('sync')}
-              className={`h-8 flex items-center gap-1.5 px-3 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 transition-colors select-none ${
-                batchMode === 'sync'
-                  ? 'bg-app-primary text-app-primary-fg shadow-xs font-bold'
-                  : 'text-app-text-muted hover:text-app-text hover:bg-app-card-inner-hover'
-              } ${isProcessing ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'}`}
-            >
-              <RefreshCw className="w-3.5 h-3.5 shrink-0" />
-              <span>Synchronize</span>
-            </button>
-
-            <button
-              type="button"
-              disabled={isProcessing}
-              onClick={() => setBatchMode('extract')}
-              className={`h-8 flex items-center gap-1.5 px-3 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 transition-colors select-none ${
-                batchMode === 'extract'
-                  ? 'bg-app-primary text-app-primary-fg shadow-xs font-bold'
-                  : 'text-app-text-muted hover:text-app-text hover:bg-app-card-inner-hover'
-              } ${isProcessing ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'}`}
-            >
-              <FileDown className="w-3.5 h-3.5 shrink-0" />
-              <span>Extract</span>
-            </button>
-
-            <button
-              type="button"
-              disabled={isProcessing}
-              onClick={() => setBatchMode('translate')}
-              className={`h-8 flex items-center gap-1.5 px-3 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 transition-colors select-none ${
-                batchMode === 'translate'
-                  ? 'bg-app-primary text-app-primary-fg shadow-xs font-bold'
-                  : 'text-app-text-muted hover:text-app-text hover:bg-app-card-inner-hover'
-              } ${isProcessing ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'}`}
-            >
-              <Languages className="w-3.5 h-3.5 shrink-0" />
-              <span>Translate (AI)</span>
-            </button>
-
-            <button
-              type="button"
-              disabled={isProcessing}
-              onClick={() => setBatchMode('generate')}
-              className={`h-8 flex items-center gap-1.5 px-3 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 transition-colors select-none ${
-                batchMode === 'generate'
-                  ? 'bg-app-primary text-app-primary-fg shadow-xs font-bold'
-                  : 'text-app-text-muted hover:text-app-text hover:bg-app-card-inner-hover'
-              } ${isProcessing ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'}`}
-            >
-              <Sparkles className="w-3.5 h-3.5 shrink-0" />
-              <span>Generate (Whisper)</span>
-            </button>
+            {BATCH_FEATURES.map((feature) => {
+              const Icon = feature.icon
+              return (
+                <button
+                  key={feature.id}
+                  type="button"
+                  disabled={isProcessing}
+                  onClick={() => setBatchMode(feature.id)}
+                  className={`h-8 flex items-center gap-1.5 px-3 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 transition-colors select-none ${
+                    batchMode === feature.id
+                      ? 'bg-app-primary text-app-primary-fg shadow-xs font-bold'
+                      : 'text-app-text-muted hover:text-app-text hover:bg-app-card-inner-hover'
+                  } ${isProcessing ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'}`}
+                >
+                  <Icon className="w-3.5 h-3.5 shrink-0" />
+                  <span>{feature.batchLabel ?? feature.label}</span>
+                </button>
+              )
+            })}
           </div>
 
           <div className="text-[11px] text-app-text-muted hidden md:flex items-center gap-1.5 min-w-0 shrink overflow-hidden pr-3 sm:pr-4">
             <Layers className="w-3.5 h-3.5 text-brand-500 shrink-0" />
             <span className="truncate">
-              {batchMode === 'sync' && 'Align series episodes with subtitles'}
-              {batchMode === 'extract' && 'Extract embedded subtitle tracks from video files'}
-              {batchMode === 'generate' && 'Transcribe speech with Whisper AI'}
-              {batchMode === 'translate' && 'Translate subtitles with AI'}
+              {BATCH_FEATURES.find((f) => f.id === batchMode)?.batchDesc}
             </span>
           </div>
         </div>
@@ -282,10 +243,10 @@ export const BatchView: React.FC<BatchViewProps> = (props) => {
       <div className="bg-app-card border border-app-card-border rounded-xl p-3 shadow-xs transition-colors">
         <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
           {batchMode === 'sync' && (
-            <div className="flex flex-wrap items-center gap-x-6 gap-y-2.5">
+            <div className="flex flex-wrap items-center gap-x-6 gap-y-3.5">
               <div className="flex items-center gap-3">
-                <span className="font-semibold text-app-text flex items-center gap-1.5">
-                  <Sliders className="w-3.5 h-3.5 text-brand-500" /> Sync Engine Mode:
+                <span className="text-[13px] font-semibold text-app-text flex items-center gap-1.5">
+                  <Sliders className="w-4 h-4 text-brand-500" /> Sync Engine Mode:
                 </span>
                 <div className="flex items-center gap-0.5 p-0.5 bg-app-card-inner border border-app-card-inner-border rounded-lg shrink-0">
                   {(['Best Match', 'Standard', 'Smart', 'Split sync'] as BatchSyncMode[]).map((mode) => (
@@ -294,7 +255,7 @@ export const BatchView: React.FC<BatchViewProps> = (props) => {
                       type="button"
                       disabled={isProcessing}
                       onClick={() => setSyncMode(mode)}
-                      className={`h-7 px-3 text-[11px] font-semibold rounded-md whitespace-nowrap flex items-center justify-center transition-colors select-none ${
+                      className={`h-6 px-2.5 text-[11px] font-semibold rounded-md whitespace-nowrap flex items-center justify-center transition-colors select-none ${
                         syncMode === mode
                           ? 'bg-app-primary text-app-primary-fg shadow-xs font-bold'
                           : 'text-app-text-muted hover:text-app-text hover:bg-app-card-inner-hover'

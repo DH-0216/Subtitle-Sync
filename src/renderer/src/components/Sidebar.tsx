@@ -1,6 +1,6 @@
 import React from "react";
-import { RefreshCw, FileUp, Sparkles, Languages, WifiOff, Layers } from "lucide-react";
-import { SubtitleAction } from "./SubtitleModeSelector";
+import { WifiOff } from "lucide-react";
+import { FEATURES, SubtitleAction } from "../constants/features";
 import { SidebarNav, SidebarNavItem } from "./common";
 import { useUIStore } from "../store";
 
@@ -11,38 +11,12 @@ interface SidebarProps {
   isOnline?: boolean;
 }
 
-const NAV_ITEMS: readonly SidebarNavItem<SubtitleAction>[] = [
-  {
-    id: "sync",
-    label: "Synchronize Subtitle",
-    icon: RefreshCw,
-    badge: null,
-  },
-  {
-    id: "extract",
-    label: "Extract Subtitle",
-    icon: FileUp,
-    badge: null,
-  },
-  {
-    id: "translate",
-    label: "Translate Subtitle",
-    icon: Languages,
-    badge: null,
-  },
-  {
-    id: "generate",
-    label: "Generate Subtitle",
-    icon: Sparkles,
-    badge: "BETA",
-  },
-  {
-    id: "batch",
-    label: "Batch Process",
-    icon: Layers,
-    badge: null,
-  },
-];
+const NAV_ITEMS: readonly SidebarNavItem<SubtitleAction>[] = FEATURES.map((feature) => ({
+  id: feature.id,
+  label: feature.label,
+  icon: feature.icon,
+  badge: feature.badge,
+}));
 
 export const Sidebar: React.FC<SidebarProps> = ({
   currentAction: propAction,
