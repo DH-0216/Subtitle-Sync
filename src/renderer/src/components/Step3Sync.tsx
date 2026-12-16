@@ -7,6 +7,17 @@ import { SubtitleTrack } from './Step1Video'
 export type SyncMode = 'Standard' | 'Smart' | 'Split sync'
 export type SyncReferenceType = 'audio' | 'embedded-sub' | 'external-sub'
 
+const ALL_SYNC_MODES: readonly SyncMode[] = ['Standard', 'Smart', 'Split sync']
+
+function renderAlternativeModes(activeMode: SyncMode): React.ReactNode {
+  const others = ALL_SYNC_MODES.filter((m) => m !== activeMode)
+  return (
+    <>
+      <strong className="font-bold keep-bold">&quot;{others[0]}&quot;</strong> or <strong className="font-bold keep-bold">&quot;{others[1]}&quot;</strong> mode
+    </>
+  )
+}
+
 export interface RecommendationData {
   mode: SyncMode
   title: string
@@ -14,6 +25,8 @@ export interface RecommendationData {
   type: 'warning' | 'success' | 'info'
   recapInfo?: {
     cueCount: number
+    startMs?: number
+    startTimeStr?: string
     endMs: number
     endTimeStr: string
   } | null
@@ -105,62 +118,54 @@ export const Step3Sync: React.FC<Step3SyncProps> = ({
       {recommendation && unlocked && (
         <div
           className={`mb-4 p-4 rounded-xl border transition-all duration-300 shadow-xs flex flex-col gap-2.5 ${
-            recommendation.type === 'warning'
+            userSelectedMode && syncMode !== recommendation.mode
               ? 'bg-amber-50/90 border-amber-300/80 text-amber-950 dark:bg-amber-950/30 dark:border-amber-500/30 dark:text-amber-200'
-              : recommendation.type === 'success'
-              ? 'bg-emerald-50/90 border-emerald-300/80 text-emerald-950 dark:bg-emerald-950/30 dark:border-emerald-500/30 dark:text-emerald-200'
-              : 'bg-blue-50/90 border-blue-200 text-blue-950 dark:bg-blue-950/30 dark:border-blue-500/30 dark:text-blue-200'
+              : 'bg-emerald-50/90 border-emerald-300/80 text-emerald-950 dark:bg-emerald-950/30 dark:border-emerald-500/30 dark:text-emerald-200'
           }`}
         >
-          <div className="font-bold text-xs sm:text-sm flex items-start gap-2 leading-snug">
-            <span className="w-5 shrink-0 text-center text-sm leading-none">
-              {recommendation.type === 'warning' ? '⚡' : recommendation.type === 'success' ? '✅' : '🎬'}
-            </span>
-            <span className="font-semibold">{recommendation.title.replace(/^[⚡✅🎬💡⚠️]\s*/, '')}</span>
-          </div>
-
-          <div className="text-xs text-app-text flex items-start gap-2 leading-relaxed">
+          <div className="text-xs font-normal text-app-text flex items-start gap-2 leading-relaxed">
             <span className="w-5 shrink-0 text-center text-sm leading-none">💡</span>
-            <span>{recommendation.hint.replace(/^💡\s*/, '')}</span>
-          </div>
-
-          <div className="text-[11px] font-medium text-app-text-muted flex items-start gap-2 leading-relaxed">
-            <span className="w-5 shrink-0 text-center text-sm leading-none">🎯</span>
             <div>
               {!userSelectedMode ? (
                 <span>
-                  Automatically selected &quot;{recommendation.mode}&quot; according to recommendation.{' '}
-                  {recommendation.mode === 'Split sync'
-                    ? 'If it does not fix the subtitle, try "Smart" mode or check if the audio track matches.'
-                    : "If it does not fix the subtitle, try again and select the 'Split sync' option."}
+                  Automatically selected <strong className="font-bold keep-bold">&quot;{recommendation.mode}&quot;</strong> according to recommendation. If it does not fix the subtitle, try{' '}
+                  {renderAlternativeModes(recommendation.mode)} or check if the audio track matches.
                 </span>
               ) : (
                 <span>
-                  Selected &quot;{syncMode}&quot;
-                  {recommendation.mode && recommendation.mode !== syncMode ? ` (Recommended: "${recommendation.mode}")` : ''}.{' '}
-                  {syncMode === 'Split sync'
-                    ? 'If it does not fix the subtitle, try "Smart" mode or verify the audio track.'
-                    : "If it does not fix the subtitle, try again and select the 'Split sync' option."}
+                  Selected <strong className="font-bold keep-bold">&quot;{syncMode}&quot;</strong>
+                  {recommendation.mode && recommendation.mode !== syncMode ? (
+                    <>
+                      {' '}
+                      (Recommended: <strong className="font-bold keep-bold">&quot;{recommendation.mode}&quot;</strong>)
+                    </>
+                  ) : (
+                    ''
+                  )}
+                  . If it does not fix the subtitle, try {renderAlternativeModes(syncMode)} or verify the audio track.
                 </span>
               )}
             </div>
           </div>
+        </div>
+      )}
 
-          {recommendation.recapInfo && setSkipIntroRecap && (
-            <label className="mt-1 pt-2 border-t border-current/15 flex items-center gap-2 text-xs cursor-pointer select-none">
-              <input
-                type="checkbox"
-                disabled={isSyncing}
-                checked={skipIntroRecap}
-                onChange={(e) => setSkipIntroRecap(e.target.checked)}
-                className="rounded border-app-card-border text-blue-600 focus:ring-blue-500 cursor-pointer"
-              />
-              <span>
-                Intro recap detected in subtitle (Cues 1–{recommendation.recapInfo.cueCount}, ends {recommendation.recapInfo.endTimeStr}) —{' '}
-                <strong>Check to remove</strong> if your video has no recap.
-              </span>
-            </label>
-          )}
+      {/* Intro Recap Detection Option */}
+      {recommendation?.recapInfo && setSkipIntroRecap && unlocked && (
+        <div className="mb-4 p-3 rounded-xl border bg-app-card-inner border-app-card-inner-border text-app-text transition-colors">
+          <label className="flex items-center gap-2 text-xs cursor-pointer select-none">
+            <input
+              type="checkbox"
+              disabled={isSyncing}
+              checked={skipIntroRecap}
+              onChange={(e) => setSkipIntroRecap(e.target.checked)}
+              className="w-4 h-4 shrink-0 rounded border-app-card-border text-blue-600 focus:ring-blue-500 cursor-pointer"
+            />
+            <span>
+              Intro recap detected in subtitle ({recommendation.recapInfo.startTimeStr ?? '00:00:00'}–{recommendation.recapInfo.endTimeStr}) —{' '}
+              <strong>Check to remove</strong> if your video has no recap.
+            </span>
+          </label>
         </div>
       )}
 

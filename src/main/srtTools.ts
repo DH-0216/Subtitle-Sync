@@ -587,6 +587,8 @@ export function getUniqueFilePath(targetPath: string): string {
 
 export interface LeadingRecapInfo {
   cueCount: number
+  startMs: number
+  startTimeStr: string
   endMs: number
   endTimeStr: string
 }
@@ -665,13 +667,16 @@ export function detectLeadingRecap(cues: SrtCue[]): LeadingRecapInfo | null {
 
   // Require at least 3 cues and >= 20s duration (unless explicit recap keyword + >= 3 cues)
   if (endIdx < 3) return null
+  const startMs = cues[0].startMs
   const endMs = cues[endIdx - 1].endMs
-  const spanMs = endMs - cues[0].startMs
+  const spanMs = endMs - startMs
   if (!hasExplicitRecapKeyword && spanMs < 20_000) return null
   if (cues.length - endIdx < 10) return null
 
   return {
     cueCount: endIdx,
+    startMs,
+    startTimeStr: formatHms(startMs),
     endMs,
     endTimeStr: formatHms(endMs)
   }

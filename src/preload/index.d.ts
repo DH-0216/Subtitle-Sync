@@ -103,6 +103,8 @@ export interface IElectronAPI {
       type: 'warning' | 'success' | 'info'
       recapInfo?: {
         cueCount: number
+        startMs?: number
+        startTimeStr?: string
         endMs: number
         endTimeStr: string
       } | null

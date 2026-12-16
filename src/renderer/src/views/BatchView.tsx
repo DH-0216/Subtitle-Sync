@@ -328,9 +328,9 @@ export const BatchView: React.FC<BatchViewProps> = (props) => {
                   disabled={isProcessing}
                   checked={skipIntroRecap}
                   onChange={(e) => setSkipIntroRecap(e.target.checked)}
-                  className="w-3.5 h-3.5 rounded text-blue-600 focus:ring-0 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                  className="w-4 h-4 shrink-0 rounded text-blue-600 focus:ring-0 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
                 />
-                <span>Skip intro recap (if detected)</span>
+                <span>Skip intro recap (if detected in subtitle — check if your video has no recap)</span>
               </label>
             </div>
           )}
