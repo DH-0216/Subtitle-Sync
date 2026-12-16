@@ -214,7 +214,8 @@ export const BatchView: React.FC<BatchViewProps> = (props) => {
             items={BATCH_FEATURES.map((f) => ({
               id: f.id,
               label: f.batchLabel ?? f.label,
-              icon: f.icon
+              icon: f.icon,
+              badge: f.badge
             }))}
             activeId={batchMode}
             onSelect={setBatchMode}

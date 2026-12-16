@@ -5,6 +5,7 @@ export interface SegmentedTabItem<T extends string = string> {
   id: T
   label: string
   icon?: LucideIcon
+  badge?: string | null
 }
 
 export interface SegmentedTabsProps<T extends string = string> {
@@ -46,6 +47,17 @@ export function SegmentedTabs<T extends string = string>({
           >
             {Icon && <Icon className="w-3.5 h-3.5 shrink-0" />}
             <span>{item.label}</span>
+            {item.badge && (
+              <sup
+                className={`ml-0.5 text-[9px] font-bold leading-none px-1 py-0.5 rounded uppercase tracking-wide ${
+                  isActive
+                    ? 'bg-white/20 text-app-primary-fg'
+                    : 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                }`}
+              >
+                {item.badge}
+              </sup>
+            )}
           </button>
         )
       })}
