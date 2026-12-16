@@ -3,6 +3,7 @@ import { Sparkles } from 'lucide-react'
 import { translationLanguages } from './Step2Translate'
 import { StepCard } from './common/StepCard'
 import { Step3ActionFooter } from './common/Step3ActionFooter'
+import { StepSummaryBanner } from './common/StepSummaryBanner'
 
 interface Step3TranslateProps {
   unlocked: boolean
@@ -47,31 +48,24 @@ export const Step3Translate: React.FC<Step3TranslateProps> = ({
       lockedMessage="Select subtitle file in Step 1 first"
     >
       {/* Summary Banner */}
-      <div className="mb-4 p-4 rounded-xl border border-app-card-inner-border bg-app-card-inner flex items-start gap-3">
-        <div className="p-2 rounded-lg bg-app-primary text-app-primary-fg shadow-2xs shrink-0">
-          <Sparkles className="w-4 h-4" />
-        </div>
-        <div className="text-xs space-y-1">
-          <div className="font-bold text-app-text">
-            Ready to translate dialogues via {aiProvider.toUpperCase()} AI
-          </div>
-          <p className="text-app-text-muted leading-relaxed">
-            The AI engine will parse cues from{' '}
-            <span className="font-mono font-bold text-blue-600 dark:text-blue-300">
-              {sourceFileName || 'chosen subtitle'}
-            </span>{' '}
-            and translate them into{' '}
-            <span className="font-bold text-blue-600 dark:text-blue-400">
-              {targetLangName}
-            </span>{' '}
-            into a{' '}
-            <span className="font-bold uppercase text-blue-600 dark:text-blue-400">
-              .{format}
-            </span>{' '}
-            file preserving all cue timings and formatting.
-          </p>
-        </div>
-      </div>
+      <StepSummaryBanner
+        icon={<Sparkles className="w-4 h-4" />}
+        title={`Ready to translate dialogues via ${aiProvider.toUpperCase()} AI`}
+      >
+        The AI engine will parse cues from{' '}
+        <span className="font-mono font-bold text-blue-600 dark:text-blue-300">
+          {sourceFileName || 'chosen subtitle'}
+        </span>{' '}
+        and translate them into{' '}
+        <span className="font-bold text-blue-600 dark:text-blue-400">
+          {targetLangName}
+        </span>{' '}
+        into a{' '}
+        <span className="font-bold uppercase text-blue-600 dark:text-blue-400">
+          .{format}
+        </span>{' '}
+        file preserving all cue timings and formatting.
+      </StepSummaryBanner>
 
       {/* Reusable Execution, Progress & Output Action Footer */}
       <Step3ActionFooter

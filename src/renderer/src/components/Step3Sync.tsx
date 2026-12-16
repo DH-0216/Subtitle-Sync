@@ -1,16 +1,15 @@
 import React from 'react'
-import { Zap, Search, Scissors, RefreshCw, Sparkles, Volume2, FileText, FolderOpen, X } from 'lucide-react'
+import { RefreshCw, Sparkles, Volume2, FileText, FolderOpen, X } from 'lucide-react'
 import { StepCard } from './common/StepCard'
 import { Step3ActionFooter } from './common/Step3ActionFooter'
 import { SubtitleTrack } from './Step1Video'
+import { SYNC_MODES, SyncMode } from '../constants/syncModes'
 
-export type SyncMode = 'Standard' | 'Smart' | 'Split sync'
+export type { SyncMode }
 export type SyncReferenceType = 'audio' | 'embedded-sub' | 'external-sub'
 
-const ALL_SYNC_MODES: readonly SyncMode[] = ['Standard', 'Smart', 'Split sync']
-
 function renderAlternativeModes(activeMode: SyncMode): React.ReactNode {
-  const others = ALL_SYNC_MODES.filter((m) => m !== activeMode)
+  const others = SYNC_MODES.filter((m) => m.id !== activeMode).map((m) => m.id)
   return (
     <>
       <strong className="font-bold keep-bold">&quot;{others[0]}&quot;</strong> or <strong className="font-bold keep-bold">&quot;{others[1]}&quot;</strong> mode
@@ -86,26 +85,6 @@ export const Step3Sync: React.FC<Step3SyncProps> = ({
 }) => {
   const textSubTracks = subtitleTracks.filter((t) => t.isText)
   const hasTextSubTracks = textSubTracks.length > 0
-  const modes: { id: SyncMode; title: string; desc: string; icon: any }[] = [
-    {
-      id: 'Standard',
-      title: 'Standard',
-      desc: 'Fast 1-pass alignment. Best for fixed time shift.',
-      icon: Zap
-    },
-    {
-      id: 'Smart',
-      title: 'Smart',
-      desc: '4-pass scoring algorithm. Fixes speed & fps drift.',
-      icon: Search
-    },
-    {
-      id: 'Split sync',
-      title: 'Split sync',
-      desc: 'Piecewise alignment for different cuts & TV ads.',
-      icon: Scissors
-    }
-  ]
 
   return (
     <StepCard
@@ -293,7 +272,7 @@ export const Step3Sync: React.FC<Step3SyncProps> = ({
 
       {/* Mode Cards */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mb-4">
-        {modes.map((m) => {
+        {SYNC_MODES.map((m) => {
           const Icon = m.icon
           const selected = syncMode === m.id
           const isRec = recommendedMode === m.id

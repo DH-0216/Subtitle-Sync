@@ -3,6 +3,7 @@ import { Sparkles } from 'lucide-react'
 import { GenerateConfig } from './Step2Generate'
 import { StepCard } from './common/StepCard'
 import { Step3ActionFooter } from './common/Step3ActionFooter'
+import { StepSummaryBanner } from './common/StepSummaryBanner'
 
 interface Step3GenerateProps {
   unlocked: boolean
@@ -37,27 +38,20 @@ export const Step3Generate: React.FC<Step3GenerateProps> = ({
       lockedMessage="Select reference movie in Step 1 first"
     >
       {/* Summary Banner */}
-      <div className="mb-4 p-4 rounded-xl border border-app-card-inner-border bg-app-card-inner flex items-start gap-3">
-        <div className="p-2 rounded-lg bg-app-primary text-app-primary-fg shadow-2xs shrink-0">
-          <Sparkles className="w-4 h-4" />
-        </div>
-        <div className="text-xs space-y-1">
-          <div className="font-bold text-app-text">
-            Ready to transcribe speech into subtitles
-          </div>
-          <p className="text-app-text-muted leading-relaxed">
-            The offline Whisper AI engine will extract audio from track #{selectedTrack ?? 0} and transcribe dialogue into a{' '}
-            <span className="font-bold uppercase text-blue-600 dark:text-blue-400">
-              .{config.format}
-            </span>{' '}
-            file using the{' '}
-            <span className="font-bold uppercase text-blue-600 dark:text-blue-400">
-              {config.modelQuality}
-            </span>{' '}
-            model.
-          </p>
-        </div>
-      </div>
+      <StepSummaryBanner
+        icon={<Sparkles className="w-4 h-4" />}
+        title="Ready to transcribe speech into subtitles"
+      >
+        The offline Whisper AI engine will extract audio from track #{selectedTrack ?? 0} and transcribe dialogue into a{' '}
+        <span className="font-bold uppercase text-blue-600 dark:text-blue-400">
+          .{config.format}
+        </span>{' '}
+        file using the{' '}
+        <span className="font-bold uppercase text-blue-600 dark:text-blue-400">
+          {config.modelQuality}
+        </span>{' '}
+        model.
+      </StepSummaryBanner>
 
       {/* Reusable Execution, Progress & Output Action Footer */}
       <Step3ActionFooter
