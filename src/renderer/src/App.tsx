@@ -161,11 +161,24 @@ export default function App() {
       setIsOnline(online)
       if (!showToast) return
       if (online) {
-        toast.success('Internet connection restored!', { duration: 3500, icon: '🌐' })
+        toast.success('Internet connection restored!', {
+          duration: 3500,
+          icon: '🌐',
+          style: {
+            background: '#0F2922',
+            color: '#D1FAE5',
+            border: '1px solid #059669'
+          }
+        })
       } else {
         toast('You are now in Offline Mode. Subtitle sync and movie transcription run 100% locally!', {
           duration: 5500,
-          icon: '📡'
+          icon: '📡',
+          style: {
+            background: '#271A0C',
+            color: '#FDE68A',
+            border: '1px solid #B45309'
+          }
         })
       }
     }
