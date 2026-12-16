@@ -96,11 +96,11 @@ function analyzeRecommendationCore(
     }
   }
 
-  // Check C: Large runtime discrepancy (> 180 seconds)
+  // Check C: Large runtime discrepancy (> 360 seconds)
   if (video?.durationSec && cues.length > 0) {
     const subDurationSec = Math.max(...cues.map((c) => c.endMs)) / 1000
     const diffSec = Math.abs(video.durationSec - subDurationSec)
-    if (diffSec > 180) {
+    if (diffSec > 360) {
       return {
         mode: 'Split sync',
         title: `Substantial runtime difference (~${Math.round(diffSec / 60)} min) — Recommended: 'Split sync' mode.`,
