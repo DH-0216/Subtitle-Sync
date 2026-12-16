@@ -25,6 +25,7 @@ export type ProgressCallback = (percent: number, message?: string) => void
 
 const SCORE_REGEX = /score\D{0,6}(-?\d+(?:\.\d+)?)/i
 const PERCENT_REGEX = /(?:^|\D)(\d{1,3})%(?:\D|$)/
+const OFFSET_SEC_REGEX = /offset\s+seconds:\s*(-?\d+(?:\.\d+)?)/i
 const SPLIT_SEG_REGEX = /(\d+)\s+cue\(s\)\s+offset\s+(-?\d+(?:\.\d+)?)s/i
 
 export interface SplitSegmentInfo {
@@ -36,7 +37,7 @@ export class SyncEngine {
   private currentProc: ChildProcess | null = null
   private cancelled = false
   private currentOut: string | null = null
-  private pendingPassResolve: ((val: { code: number; score: number | null; splitSegments: SplitSegmentInfo[] }) => void) | null = null
+  private pendingPassResolve: ((val: { code: number; score: number | null; offsetSec: number | null; splitSegments: SplitSegmentInfo[] }) => void) | null = null
 
   constructor(
     private onLog: LogCallback,
@@ -54,7 +55,7 @@ export class SyncEngine {
     if (this.pendingPassResolve) {
       const res = this.pendingPassResolve
       this.pendingPassResolve = null
-      res({ code: -1, score: null, splitSegments: [] })
+      res({ code: -1, score: null, offsetSec: null, splitSegments: [] })
     }
     // Delete any partial output file if it was created on disk
     if (this.currentOut && fs.existsSync(this.currentOut)) {
@@ -82,10 +83,10 @@ export class SyncEngine {
     out: string,
     extra: string[] = [],
     onPassProgress?: (pct: number) => void
-  ): Promise<{ code: number; score: number | null; splitSegments: SplitSegmentInfo[] }> {
+  ): Promise<{ code: number; score: number | null; offsetSec: number | null; splitSegments: SplitSegmentInfo[] }> {
     return new Promise((resolve) => {
       if (this.cancelled) {
-        resolve({ code: -1, score: null, splitSegments: [] })
+        resolve({ code: -1, score: null, offsetSec: null, splitSegments: [] })
         return
       }
 
@@ -115,6 +116,7 @@ export class SyncEngine {
       this.currentProc = proc
 
       let score: number | null = null
+      let offsetSec: number | null = null
       let estimatedProgress = 10
       const splitSegments: SplitSegmentInfo[] = []
 
@@ -160,12 +162,18 @@ export class SyncEngine {
             onPassProgress?.(estimatedProgress)
           }
 
+          const offMatch = trimmed.match(OFFSET_SEC_REGEX)
+          if (offMatch) {
+            const parsedOff = parseFloat(offMatch[1])
+            if (!isNaN(parsedOff)) offsetSec = parsedOff
+          }
+
           const segMatch = trimmed.match(SPLIT_SEG_REGEX)
           if (segMatch) {
             const cues = parseInt(segMatch[1], 10)
-            const offsetSec = parseFloat(segMatch[2])
-            if (!isNaN(cues) && !isNaN(offsetSec)) {
-              splitSegments.push({ cues, offsetSec })
+            const segOffsetSec = parseFloat(segMatch[2])
+            if (!isNaN(cues) && !isNaN(segOffsetSec)) {
+              splitSegments.push({ cues, offsetSec: segOffsetSec })
             }
           }
         }
@@ -184,7 +192,7 @@ export class SyncEngine {
           if (exitCode === 0) {
             onPassProgress?.(100)
           }
-          resolve({ code: exitCode, score, splitSegments })
+          resolve({ code: exitCode, score, offsetSec, splitSegments })
         }
       })
 
@@ -195,7 +203,7 @@ export class SyncEngine {
         if (this.pendingPassResolve === resolve) {
           this.pendingPassResolve = null
           this.onLog(`[ERROR] Failed to launch ffsubsync: ${err.message}`)
-          resolve({ code: 1, score: null, splitSegments: [] })
+          resolve({ code: 1, score: null, offsetSec: null, splitSegments: [] })
         }
       })
     })
@@ -496,10 +504,20 @@ export class SyncEngine {
         return { success: false, score: null }
       }
 
+      let origCues = [] as ReturnType<typeof parseSrt>
+      try {
+        if (fs.existsSync(options.sub)) {
+          origCues = parseSrt(fs.readFileSync(options.sub, 'utf-8'))
+        }
+      } catch {}
+
       let bestScore = -Infinity
+      let bestOffsetSec: number | null = null
       let bestP1File: string | null = null
+      let usedGss = false
       if (baseRes.code === 0 && fs.existsSync(baseOut) && fs.statSync(baseOut).size > 0) {
         bestScore = baseRes.score ?? 0
+        bestOffsetSec = baseRes.offsetSec
         bestP1File = baseOut
       }
 
@@ -510,6 +528,7 @@ export class SyncEngine {
       }
 
       // Pass 1B: Score-gated speed drift check (--gss) on serialized .npz or .srt
+      // Require >= 15% improvement so runtime diffs from scene cuts do not falsely trigger speed stretching
       const gssRef = !isRefSub && fs.existsSync(webrtcNpzPath) ? webrtcNpzPath : audioRefInput
       const gssOut = join(tempDir, 'p1_gss.srt')
       const gssExtra = buildBaseExtra(gssRef === options.video, false)
@@ -530,10 +549,12 @@ export class SyncEngine {
         gssRes.code === 0 &&
         fs.existsSync(gssOut) &&
         fs.statSync(gssOut).size > 0 &&
-        (gssRes.score ?? 0) > (bestP1File ? bestScore * 1.03 : -Infinity)
+        (gssRes.score ?? 0) > (bestP1File ? bestScore * 1.15 : -Infinity)
       ) {
         bestScore = gssRes.score ?? 0
+        bestOffsetSec = gssRes.offsetSec
         bestP1File = gssOut
+        usedGss = true
         this.onLog(`[SPLIT] Speed drift correction improved score (${bestScore.toFixed(1)}) — using --gss anchor.`)
       }
 
@@ -570,7 +591,9 @@ export class SyncEngine {
           (auditokRes.score ?? 0) > bestScore
         ) {
           bestScore = auditokRes.score ?? 0
+          bestOffsetSec = auditokRes.offsetSec
           bestP1File = auditokOut
+          usedGss = false
           winningVad = 'auditok'
           if (fs.existsSync(auditokNpzPath)) {
             pass2RefInput = auditokNpzPath
@@ -591,25 +614,42 @@ export class SyncEngine {
         return { success: false, score: null }
       }
 
-      // Compute dynamic Pass 2 search window from reference vs. Pass-1 subtitle runtime difference
-      let dynamicMaxOffsetSec = 180
+      // If Pass 1 did not rescale speed and dropped leading cues (< 0s), run Pass 2 on unclipped original cues
+      // so leading dialogue / cold opens are never lost before piecewise splitting.
+      const pass1DroppedCues = origCues.length > 0 && pass1Cues.length < origCues.length
+      const usingOrigCuesForPass2 = !usedGss && pass1DroppedCues
+      const pass2AnchorCues = usingOrigCuesForPass2 ? origCues : pass1Cues
+      if (usingOrigCuesForPass2) {
+        this.onLog(
+          `[SPLIT] Preserving ${origCues.length - pass1Cues.length} leading cue(s) clipped by Pass 1 global shift for Pass 2 cut alignment.`
+        )
+      }
+
+      // Compute dynamic Pass 2 search window from reference vs. Pass-2-input subtitle runtime difference
+      let dynamicMaxOffsetSec = 300
       try {
-        const pass1DurationSec = pass1Cues[pass1Cues.length - 1].endMs / 1000
+        const sourceDurationSec = pass2AnchorCues[pass2AnchorCues.length - 1].endMs / 1000
         if (refDurationSec !== null && refDurationSec > 0) {
-          const diffSec = Math.abs(refDurationSec - pass1DurationSec)
-          dynamicMaxOffsetSec = Math.min(600, Math.max(180, Math.ceil(diffSec + 120)))
+          const diffSec = Math.abs(refDurationSec - sourceDurationSec)
+          dynamicMaxOffsetSec = Math.min(900, Math.max(300, Math.ceil(diffSec + 150)))
+        }
+        if (usingOrigCuesForPass2 && bestOffsetSec !== null) {
+          dynamicMaxOffsetSec = Math.min(
+            900,
+            Math.max(dynamicMaxOffsetSec, Math.ceil(Math.abs(bestOffsetSec) + 240))
+          )
         }
       } catch {}
 
       this.onLog(`[SPLIT] Dynamic Pass 2 cut search window: ±${dynamicMaxOffsetSec}s`)
 
-      // Pass 2: Piecewise split (--split-penalty 10 --no-fix-framerate) with [#idx] cue tracking
-      const taggedInput = tagSrtCuesForSplit(pass1Cues)
+      // Pass 2: Piecewise split (--split-penalty 7 --no-fix-framerate) with [#idx] cue tracking
+      const taggedInput = tagSrtCuesForSplit(pass2AnchorCues)
       fs.writeFileSync(pass2In, writeSrt(taggedInput), 'utf-8')
 
       const pass2UsingNpz = !isRefSub && (pass2RefInput === webrtcNpzPath || pass2RefInput === auditokNpzPath)
       const buildPass2Extra = (maxOffSec: number): string[] => {
-        const extra = ['--split-penalty', '10', '--max-offset-seconds', String(maxOffSec), '--no-fix-framerate']
+        const extra = ['--split-penalty', '7', '--max-offset-seconds', String(maxOffSec), '--no-fix-framerate']
         if (!isRefSub && !pass2UsingNpz) {
           if (!audioRefIsWav && options.trackIndex !== undefined && options.trackIndex !== null) {
             extra.push('--reference-stream', `0:a:${options.trackIndex}`)
@@ -639,18 +679,18 @@ export class SyncEngine {
         return { success: false, score: null }
       }
 
-      // If a large Act (>= 50 cues) hit the dynamic search ceiling, retry once with ±600s
+      // If any significant Act (>= 25 cues) hit the dynamic search ceiling, retry once with ±900s
       const hitCeiling =
-        dynamicMaxOffsetSec < 600 &&
+        dynamicMaxOffsetSec < 900 &&
         pass2Res.code === 0 &&
         pass2Res.splitSegments.some(
-          (seg) => seg.cues >= 50 && Math.abs(seg.offsetSec) >= dynamicMaxOffsetSec - 5
+          (seg) => seg.cues >= 25 && Math.abs(seg.offsetSec) >= dynamicMaxOffsetSec - 5
         )
       if (hitCeiling) {
-        const retryMaxOffsetSec = 600
+        const retryMaxOffsetSec = 900
         const pass2RetryOut = join(tempDir, 'pass2_retry_out.srt')
         this.onLog(
-          `[SPLIT] Large Act hit ±${dynamicMaxOffsetSec}s search ceiling — retrying with ±${retryMaxOffsetSec}s...`
+          `[SPLIT] Scene segment hit ±${dynamicMaxOffsetSec}s search ceiling — retrying with ±${retryMaxOffsetSec}s...`
         )
         this.onStatus('Split Sync: Expanding cut search window...')
         const retryRes = await this.runSinglePass(
@@ -676,7 +716,7 @@ export class SyncEngine {
       if (pass2Res.code === 0 && fs.existsSync(activePass2Out) && fs.statSync(activePass2Out).size > 0) {
         const pass2RawCues = parseSrt(fs.readFileSync(activePass2Out, 'utf-8'))
         if (pass2RawCues.length > 0) {
-          const { cues: repairedCues, fixedCount } = repairSplitOutputWithTags(pass1Cues, pass2RawCues)
+          const { cues: repairedCues, fixedCount } = repairSplitOutputWithTags(pass2AnchorCues, pass2RawCues)
           if (fixedCount > 0) {
             this.onLog(
               `[SPLIT-REPAIR] Preserved chronological order for ${fixedCount} unmatched/jumped cue(s).`
