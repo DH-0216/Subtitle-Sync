@@ -679,7 +679,8 @@ const RECAP_KEYWORDS = [
   'last season on',
   'last week on',
   'පසුගිය කතා',
-  'පසුගිය සමයෙන්'
+  'පසුගිය සමයෙන්',
+  'පසුගිය සතියේ'
 ]
 
 const CREDIT_KEYWORDS = [
@@ -730,7 +731,7 @@ export function detectLeadingRecap(cues: SrtCue[]): LeadingRecapInfo | null {
     const styled = isStyledRecapCue(c.text)
     const credit = isCreditCue(c.text)
 
-    if (styled || credit || (hasExplicitRecapKeyword && i === 0)) {
+    if (styled || credit || (hasExplicitRecapKeyword && c.startMs <= 90_000)) {
       endIdx = i + 1
       // Stop right after a site credit banner that follows the recap
       if (credit && i >= 2) {
@@ -748,8 +749,9 @@ export function detectLeadingRecap(cues: SrtCue[]): LeadingRecapInfo | null {
 
   // Require at least 3 cues and >= 20s duration (unless explicit recap keyword + >= 3 cues)
   if (endIdx < 3) return null
-  const startMs = cues[0].startMs
-  const endMs = cues[endIdx - 1].endMs
+  const recapSlice = cues.slice(0, endIdx)
+  const startMs = Math.min(...recapSlice.map((c) => c.startMs))
+  const endMs = Math.max(...recapSlice.map((c) => c.endMs))
   const spanMs = endMs - startMs
   if (!hasExplicitRecapKeyword && spanMs < 20_000) return null
   if (cues.length - endIdx < 10) return null
