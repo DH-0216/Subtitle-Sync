@@ -7,13 +7,14 @@ import * as fs from 'fs'
 import * as os from 'os'
 import { join, dirname } from 'path'
 import { getFfsubsyncPath, getFfmpegPath, killProcessTree, probeVideoFile } from './media'
-import { sanitizeOutputSrt, parseSrt, writeSrt, tagSrtCuesForSplit, repairSplitOutputWithTags } from './srtTools'
+import { sanitizeOutputSrt, parseSrt, writeSrt, tagSrtCuesForSplit, repairSplitOutputWithTags, readSubtitleFile } from './srtTools'
+import type { SyncMode } from '@shared/syncModes'
 
 export interface SyncOptions {
   video: string
   sub: string
   out: string
-  mode: 'Standard' | 'Smart' | 'Split sync'
+  mode: SyncMode
   trackIndex?: number | null
   subFps?: number | null
   referenceSubPath?: string | null
@@ -439,7 +440,7 @@ export class SyncEngine {
 
       if (isRefSub && options.referenceSubPath && fs.existsSync(options.referenceSubPath)) {
         try {
-          const refCues = parseSrt(fs.readFileSync(options.referenceSubPath, 'utf-8'))
+          const refCues = parseSrt(readSubtitleFile(options.referenceSubPath))
           if (refCues.length > 0) {
             refDurationSec = refCues[refCues.length - 1].endMs / 1000
           }
@@ -507,7 +508,7 @@ export class SyncEngine {
       let origCues = [] as ReturnType<typeof parseSrt>
       try {
         if (fs.existsSync(options.sub)) {
-          origCues = parseSrt(fs.readFileSync(options.sub, 'utf-8'))
+          origCues = parseSrt(readSubtitleFile(options.sub))
         }
       } catch {}
 
@@ -608,21 +609,44 @@ export class SyncEngine {
       }
       fs.copyFileSync(bestP1File, pass1Out)
 
-      const pass1Cues = parseSrt(fs.readFileSync(pass1Out, 'utf-8'))
+      const pass1Cues = parseSrt(readSubtitleFile(pass1Out))
       if (pass1Cues.length === 0) {
         this.onLog('[ERROR] Split Sync Pass 1 produced no valid subtitle cues.')
         return { success: false, score: null }
       }
 
-      // If Pass 1 did not rescale speed and dropped leading cues (< 0s), run Pass 2 on unclipped original cues
-      // so leading dialogue / cold opens are never lost before piecewise splitting.
+      // If Pass 1 dropped leading cues (< 0s), preserve them for Pass 2 cut alignment
+      // (directly via origCues when --gss wasn't used, or by restoring cues whose shifted endMs > 200ms).
       const pass1DroppedCues = origCues.length > 0 && pass1Cues.length < origCues.length
       const usingOrigCuesForPass2 = !usedGss && pass1DroppedCues
-      const pass2AnchorCues = usingOrigCuesForPass2 ? origCues : pass1Cues
+      let pass2AnchorCues = usingOrigCuesForPass2 ? origCues : pass1Cues
       if (usingOrigCuesForPass2) {
         this.onLog(
           `[SPLIT] Preserving ${origCues.length - pass1Cues.length} leading cue(s) clipped by Pass 1 global shift for Pass 2 cut alignment.`
         )
+      } else if (usedGss && pass1DroppedCues) {
+        const droppedCount = origCues.length - pass1Cues.length
+        const firstPass1Text = pass1Cues[0]?.text?.trim()
+        if (firstPass1Text && origCues[droppedCount]?.text?.trim() === firstPass1Text) {
+          const initialShiftMs = pass1Cues[0].startMs - origCues[droppedCount].startMs
+          const restoredLeading = origCues
+            .slice(0, droppedCount)
+            .filter((c) => c.endMs + initialShiftMs > 200)
+            .map((c) => {
+              const startMs = Math.max(0, Math.round(c.startMs + initialShiftMs))
+              const endMs = Math.max(startMs + 200, Math.round(c.endMs + initialShiftMs))
+              return { ...c, startMs, endMs }
+            })
+          if (restoredLeading.length > 0) {
+            pass2AnchorCues = [...restoredLeading, ...pass1Cues].map((c, idx) => ({
+              ...c,
+              index: idx + 1
+            }))
+            this.onLog(
+              `[SPLIT] Restored ${restoredLeading.length} leading cue(s) clipped at 00:00:00 by Pass 1 speed alignment.`
+            )
+          }
+        }
       }
 
       // Compute dynamic Pass 2 search window from reference vs. Pass-2-input subtitle runtime difference
@@ -714,7 +738,7 @@ export class SyncEngine {
       }
 
       if (pass2Res.code === 0 && fs.existsSync(activePass2Out) && fs.statSync(activePass2Out).size > 0) {
-        const pass2RawCues = parseSrt(fs.readFileSync(activePass2Out, 'utf-8'))
+        const pass2RawCues = parseSrt(readSubtitleFile(activePass2Out))
         if (pass2RawCues.length > 0) {
           const { cues: repairedCues, fixedCount } = repairSplitOutputWithTags(pass2AnchorCues, pass2RawCues)
           if (fixedCount > 0) {

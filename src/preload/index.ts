@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type { AiProviderId } from '../shared/aiModels'
 import { cleanPathString, FileValidationItem } from '../shared/fileSanitizer'
+import type { SyncMode, SyncReferenceType } from '../shared/syncModes'
 
 const api = {
   getPathForFile: (file: File): string => {
@@ -66,10 +67,10 @@ const api = {
       video: string
       sub: string
       out: string
-      mode: 'Standard' | 'Smart' | 'Split sync'
+      mode: SyncMode
       trackIndex?: number | null
       subFps?: number | null
-      referenceType?: 'audio' | 'embedded-sub' | 'external-sub'
+      referenceType?: SyncReferenceType
       referenceSubTrackIndex?: number | null
       referenceSubPath?: string | null
       skipIntroRecap?: boolean

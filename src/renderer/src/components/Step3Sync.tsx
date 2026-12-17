@@ -3,10 +3,9 @@ import { RefreshCw, Sparkles, Volume2, FileText, FolderOpen, X, Info, AlertCircl
 import { StepCard } from './common/StepCard'
 import { Step3ActionFooter } from './common/Step3ActionFooter'
 import { SubtitleTrack } from './Step1Video'
-import { SYNC_MODES, SyncMode } from '../constants/syncModes'
+import { SYNC_MODES, SyncMode, SyncReferenceType } from '../constants/syncModes'
 
-export type { SyncMode }
-export type SyncReferenceType = 'audio' | 'embedded-sub' | 'external-sub'
+export type { SyncMode, SyncReferenceType }
 
 function renderAlternativeModes(activeMode: SyncMode): React.ReactNode {
   const others = SYNC_MODES.filter((m) => m.id !== activeMode).map((m) => m.id)

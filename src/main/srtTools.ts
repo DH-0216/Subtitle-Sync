@@ -13,6 +13,31 @@ export interface SrtCue {
   text: string
 }
 
+/**
+ * Reads a subtitle file from disk, transparently decoding UTF-8 (with or without BOM),
+ * UTF-16 LE (FF FE), and UTF-16 BE (FE FF) into a clean UTF-8 JS string.
+ */
+export function readSubtitleFile(filePath: string): string {
+  const buf = fs.readFileSync(filePath)
+  if (buf.length >= 2) {
+    if (buf[0] === 0xff && buf[1] === 0xfe) {
+      return buf.subarray(2).toString('utf16le').replace(/^\uFEFF/, '')
+    }
+    if (buf[0] === 0xfe && buf[1] === 0xff) {
+      const swapped = Buffer.from(buf.subarray(2))
+      swapped.swap16()
+      return swapped.toString('utf16le').replace(/^\uFEFF/, '')
+    }
+    if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+      return buf.subarray(3).toString('utf8').replace(/^\uFEFF/, '')
+    }
+  }
+  if (buf.length >= 4 && buf[0] !== 0 && buf[1] === 0 && buf[2] !== 0 && buf[3] === 0) {
+    return buf.toString('utf16le').replace(/^\uFEFF/, '')
+  }
+  return buf.toString('utf8').replace(/^\uFEFF/, '')
+}
+
 export function parseSrtTimestamp(ts: string): number | null {
   const match = ts.trim().match(/(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})/)
   if (!match) return null
@@ -249,7 +274,7 @@ export function sanitizeOutputSrt(filePath: string): boolean {
     return false
   }
   try {
-    const content = fs.readFileSync(filePath, 'utf-8')
+    const content = readSubtitleFile(filePath)
     const rawCues = parseSrt(content)
     if (!rawCues || rawCues.length === 0) return false
 
@@ -321,7 +346,7 @@ export function repairSplitOutputWithTags(
     return { cues: pass2RawCues, fixedCount: 0 }
   }
 
-  // 1. Group contiguous non-missing cues sharing a similar offset (+/-2500ms) into runs
+  // 1. Group non-missing cues sharing a similar offset (+/-2500ms, allowing <= 2 missing cues in between) into runs
   interface OffsetRun {
     startIdx: number
     endIdx: number
@@ -333,7 +358,7 @@ export function repairSplitOutputWithTags(
     if (entries[i].missing) continue
     const off = entries[i].p2.startMs - entries[i].p1.startMs
     const prevRun = runs[runs.length - 1]
-    if (prevRun && prevRun.endIdx === i - 1 && Math.abs(off - prevRun.offset) <= 2500) {
+    if (prevRun && i - prevRun.endIdx <= 3 && Math.abs(off - prevRun.offset) <= 2500) {
       prevRun.endIdx = i
       prevRun.count++
     } else {
@@ -341,29 +366,85 @@ export function repairSplitOutputWithTags(
     }
   }
 
-  // Downweight only boundary outlier runs (< 45 cues at start/end) or tiny interior glitches (< 15 cues)
-  // that jumped > 30s away from an adjacent large Act (>= 50 cues), so real 15-49 cue scenes stay intact.
-  const weights = new Array<number>(n).fill(1.0)
-  for (let r = 0; r < runs.length; r++) {
-    const isBoundary = r === 0 || r === runs.length - 1
-    const smallLimit = isBoundary ? 45 : 15
-    if (runs[r].count < smallLimit) {
-      const prevLarge =
-        r > 0 && runs[r - 1].count >= 50 && Math.abs(runs[r].offset - runs[r - 1].offset) > 30_000
-      const nextLarge =
-        r + 1 < runs.length &&
-        runs[r + 1].count >= 50 &&
-        Math.abs(runs[r].offset - runs[r + 1].offset) > 30_000
-      if (prevLarge || nextLarge) {
-        for (let i = runs[r].startIdx; i <= runs[r].endIdx; i++) {
-          weights[i] = 0.2
+  // Identify major Acts (>= 35 cues; fallback to the single largest run if >= 15 cues)
+  let majorRuns = runs.filter((r) => r.count >= 35)
+  if (majorRuns.length === 0 && runs.length > 0) {
+    const largest = runs.reduce((best, cur) => (cur.count > best.count ? cur : best), runs[0])
+    if (largest.count >= 15) {
+      majorRuns = [largest]
+    }
+  }
+
+  // Exclude false outlier runs that jumped away from the nearest major Act
+  // (e.g. unmatched intro recaps jumping forward into the episode, or outro credits jumping backwards).
+  // Any run (< 60 cues) that collides chronologically with a larger major Act in p2 timestamps
+  // is guaranteed to be an out-of-order jump rather than a real scene cut.
+  const excluded = new Set<number>()
+  if (majorRuns.length > 0) {
+    for (let r = 0; r < runs.length; r++) {
+      const run = runs[r]
+
+      let nearestMajor = majorRuns[0]
+      let minDist = Infinity
+      for (const m of majorRuns) {
+        if (m === run) continue
+        const dist =
+          run.endIdx < m.startIdx
+            ? m.startIdx - run.endIdx
+            : run.startIdx > m.endIdx
+            ? run.startIdx - m.endIdx
+            : 0
+        if (dist < minDist) {
+          minDist = dist
+          nearestMajor = m
+        }
+      }
+
+      if (run.count >= nearestMajor.count) continue
+
+      const collidesWithMajor =
+        (run.endIdx < nearestMajor.startIdx &&
+          entries[run.endIdx].p2.startMs > entries[nearestMajor.startIdx].p2.startMs) ||
+        (run.startIdx > nearestMajor.endIdx &&
+          entries[run.startIdx].p2.startMs < entries[nearestMajor.endIdx].p2.startMs)
+
+      const isFirst = r === 0
+      const isLast = r === runs.length - 1
+      const isBoundary = isFirst || isLast
+      if (!collidesWithMajor) {
+        if (run.count >= 35) continue
+        if (!isBoundary && run.count >= 15) continue
+        if (isBoundary && run.count >= 25) continue
+      } else if (run.count >= 60) {
+        continue
+      }
+
+      const offDiff = run.offset - nearestMajor.offset
+      const jumpThreshold = run.count < 15 ? 12_000 : 25_000
+      if (Math.abs(offDiff) <= jumpThreshold) continue
+
+      const shouldExclude =
+        collidesWithMajor ||
+        run.count < 15 ||
+        (isFirst && offDiff > jumpThreshold) ||
+        (isLast && offDiff < -jumpThreshold) ||
+        minDist > 5
+
+      if (shouldExclude) {
+        for (let i = run.startIdx; i <= run.endIdx; i++) {
+          excluded.add(i)
         }
       }
     }
   }
 
-  // 2. O(N log N) Weighted LNDS over non-missing cue startMs via coordinate-compressed Fenwick tree
-  const presentStarts = entries.filter((e) => !e.missing).map((e) => e.p2.startMs)
+  // 2. O(N log N) LNDS over non-missing, non-excluded cue startMs via coordinate-compressed Fenwick tree
+  const presentStarts = entries
+    .filter((e, idx) => !e.missing && !excluded.has(idx))
+    .map((e) => e.p2.startMs)
+  if (presentStarts.length === 0) {
+    return { cues: pass2RawCues, fixedCount: 0 }
+  }
   const sortedStarts = Array.from(new Set(presentStarts)).sort((a, b) => a - b)
   const rankMap = new Map<number, number>(sortedStarts.map((v, idx) => [v, idx + 1]))
   const bitVal = new Array<number>(sortedStarts.length + 1).fill(0)
@@ -393,10 +474,10 @@ export function repairSplitOutputWithTags(
   let globalBestV = 0
   let globalBestI = -1
   for (let i = 0; i < n; i++) {
-    if (entries[i].missing) continue
+    if (entries[i].missing || excluded.has(i)) continue
     const r = rankMap.get(entries[i].p2.startMs)!
     const [bestPrevV, bestPrevI] = query(r)
-    const curV = bestPrevV + weights[i]
+    const curV = bestPrevV + 1
     prev[i] = bestPrevI
     update(r, curV, i)
     if (curV > globalBestV) {
@@ -598,7 +679,8 @@ const RECAP_KEYWORDS = [
   'last season on',
   'last week on',
   'පසුගිය කතා',
-  'පසුගිය සමයෙන්'
+  'පසුගිය සමයෙන්',
+  'පසුගිය සතියේ'
 ]
 
 const CREDIT_KEYWORDS = [
@@ -649,7 +731,7 @@ export function detectLeadingRecap(cues: SrtCue[]): LeadingRecapInfo | null {
     const styled = isStyledRecapCue(c.text)
     const credit = isCreditCue(c.text)
 
-    if (styled || credit || (hasExplicitRecapKeyword && i === 0)) {
+    if (styled || credit || (hasExplicitRecapKeyword && c.startMs <= 90_000)) {
       endIdx = i + 1
       // Stop right after a site credit banner that follows the recap
       if (credit && i >= 2) {
@@ -667,8 +749,9 @@ export function detectLeadingRecap(cues: SrtCue[]): LeadingRecapInfo | null {
 
   // Require at least 3 cues and >= 20s duration (unless explicit recap keyword + >= 3 cues)
   if (endIdx < 3) return null
-  const startMs = cues[0].startMs
-  const endMs = cues[endIdx - 1].endMs
+  const recapSlice = cues.slice(0, endIdx)
+  const startMs = Math.min(...recapSlice.map((c) => c.startMs))
+  const endMs = Math.max(...recapSlice.map((c) => c.endMs))
   const spanMs = endMs - startMs
   if (!hasExplicitRecapKeyword && spanMs < 20_000) return null
   if (cues.length - endIdx < 10) return null
@@ -687,7 +770,7 @@ export function detectLeadingRecap(cues: SrtCue[]): LeadingRecapInfo | null {
  */
 export function createRecapTrimmedSrt(srcPath: string, outPath: string, skipCueCount: number): boolean {
   try {
-    const content = fs.readFileSync(srcPath, 'utf-8')
+    const content = readSubtitleFile(srcPath)
     const cues = parseSrt(content)
     if (!cues || cues.length <= skipCueCount) return false
     const trimmed = cues.slice(skipCueCount).map((c, idx) => ({

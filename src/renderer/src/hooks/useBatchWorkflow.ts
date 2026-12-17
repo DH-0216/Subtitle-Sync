@@ -6,7 +6,7 @@ import {
   isVideoFile,
   isSubtitleFile,
   getFileName,
-  getFileExtension
+  buildSyncedSubtitlePath
 } from '@shared/fileSanitizer'
 import { formatUserFriendlyError } from '@shared/errorUtils'
 import { AiProviderId } from '@shared/aiModels'
@@ -1045,12 +1045,6 @@ export function useBatchWorkflow(options: UseBatchWorkflowOptions = {}) {
         if (activeJobType === 'sync') {
           const sub = cleanPathString(currentItem.subPath!)
           const video = cleanPathString(currentItem.videoPath!)
-          const ext = getFileExtension(sub) || 'srt'
-          const lastSep = Math.max(sub.lastIndexOf('/'), sub.lastIndexOf('\\'))
-          const dir = lastSep !== -1 ? sub.substring(0, lastSep) : ''
-          const filename = lastSep !== -1 ? sub.substring(lastSep + 1) : sub
-          const baseName = filename.replace(new RegExp(`\\.${ext}$`, 'i'), '')
-          const outPath = dir ? `${dir}/${baseName}.synced.${ext}` : `${baseName}.synced.${ext}`
 
           let effectiveSyncMode: SyncMode = (syncMode === 'Best Match' ? 'Standard' : syncMode) as SyncMode
 
@@ -1132,6 +1126,8 @@ export function useBatchWorkflow(options: UseBatchWorkflowOptions = {}) {
           }
 
           if (cancelRequestedRef.current) break
+
+          const outPath = buildSyncedSubtitlePath(sub, effectiveSyncMode, false, referenceType)
 
           result = await window.api.engine.startSync({
             video,

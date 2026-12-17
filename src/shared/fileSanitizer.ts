@@ -281,3 +281,6 @@ export function formatBytes(bytes?: number): string {
   }
   return `${mb.toFixed(1)} MB`
 }
+
+export { buildSyncedSubtitlePath } from './syncModes'
+export type { SyncMode as SyncOutputMode } from './syncModes'

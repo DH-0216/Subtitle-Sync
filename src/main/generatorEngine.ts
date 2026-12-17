@@ -2,7 +2,7 @@ import { app } from 'electron'
 import { join } from 'path'
 import * as fs from 'fs'
 import { findBinary, killProcessTree } from './media'
-import { parseSrt, writeSrt, removeHallucinationLoops, getUniqueFilePath, cleanSdhFromCues } from './srtTools'
+import { parseSrt, writeSrt, removeHallucinationLoops, getUniqueFilePath, cleanSdhFromCues, readSubtitleFile } from './srtTools'
 import { cleanPathString } from '@shared/fileSanitizer'
 import { AiProviderId, GeminiThinkingLevel } from '@shared/aiModels'
 import { DEFAULT_AI_PROMPT, getLanguageConfig } from '@shared/translationPrompts'
@@ -156,7 +156,7 @@ export async function executeSubtitleGeneration(
       onEvent({ type: 'progress', percent: 10, message: 'Reading subtitle cues...' })
       onEvent({ type: 'log', message: `[SUBTITLE] Translating existing subtitle file: ${sourceSubPath}` })
 
-      const rawSrt = fs.readFileSync(sourceSubPath, 'utf-8')
+      const rawSrt = readSubtitleFile(sourceSubPath)
       const cues = parseSrt(rawSrt)
       if (!cues || cues.length === 0) {
         throw new Error('No valid subtitle cues found in the chosen subtitle file.')
