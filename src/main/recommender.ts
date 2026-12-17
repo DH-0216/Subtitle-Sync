@@ -4,9 +4,10 @@
  */
 import { VideoSyncDetails, getReleaseTypeAndCut, detectSubtitleFps } from './media'
 import { SrtCue, LeadingRecapInfo, detectLeadingRecap } from './srtTools'
+import type { SyncMode } from '@shared/syncModes'
 
 export interface Recommendation {
-  mode: 'Standard' | 'Smart' | 'Split sync'
+  mode: SyncMode
   title: string
   hint: string
   type: 'warning' | 'success' | 'info'

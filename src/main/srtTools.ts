@@ -321,7 +321,7 @@ export function repairSplitOutputWithTags(
     return { cues: pass2RawCues, fixedCount: 0 }
   }
 
-  // 1. Group contiguous non-missing cues sharing a similar offset (+/-2500ms) into runs
+  // 1. Group non-missing cues sharing a similar offset (+/-2500ms, allowing <= 2 missing cues in between) into runs
   interface OffsetRun {
     startIdx: number
     endIdx: number
@@ -333,7 +333,7 @@ export function repairSplitOutputWithTags(
     if (entries[i].missing) continue
     const off = entries[i].p2.startMs - entries[i].p1.startMs
     const prevRun = runs[runs.length - 1]
-    if (prevRun && prevRun.endIdx === i - 1 && Math.abs(off - prevRun.offset) <= 2500) {
+    if (prevRun && i - prevRun.endIdx <= 3 && Math.abs(off - prevRun.offset) <= 2500) {
       prevRun.endIdx = i
       prevRun.count++
     } else {
@@ -341,29 +341,70 @@ export function repairSplitOutputWithTags(
     }
   }
 
-  // Downweight only boundary outlier runs (< 45 cues at start/end) or tiny interior glitches (< 15 cues)
-  // that jumped > 30s away from an adjacent large Act (>= 50 cues), so real 15-49 cue scenes stay intact.
-  const weights = new Array<number>(n).fill(1.0)
-  for (let r = 0; r < runs.length; r++) {
-    const isBoundary = r === 0 || r === runs.length - 1
-    const smallLimit = isBoundary ? 45 : 15
-    if (runs[r].count < smallLimit) {
-      const prevLarge =
-        r > 0 && runs[r - 1].count >= 50 && Math.abs(runs[r].offset - runs[r - 1].offset) > 30_000
-      const nextLarge =
-        r + 1 < runs.length &&
-        runs[r + 1].count >= 50 &&
-        Math.abs(runs[r].offset - runs[r + 1].offset) > 30_000
-      if (prevLarge || nextLarge) {
-        for (let i = runs[r].startIdx; i <= runs[r].endIdx; i++) {
-          weights[i] = 0.2
+  // Identify major Acts (>= 35 cues; fallback to the single largest run if >= 15 cues)
+  let majorRuns = runs.filter((r) => r.count >= 35)
+  if (majorRuns.length === 0 && runs.length > 0) {
+    const largest = runs.reduce((best, cur) => (cur.count > best.count ? cur : best), runs[0])
+    if (largest.count >= 15) {
+      majorRuns = [largest]
+    }
+  }
+
+  // Exclude false small outlier runs that jumped > 25s away from the nearest major Act
+  // (e.g. unmatched intro recaps jumping forward into the episode, or outro credits jumping backwards).
+  // Excluding them before LNDS prevents them from sitting in an empty gap and crushing neighboring cues.
+  const excluded = new Set<number>()
+  if (majorRuns.length > 0) {
+    for (let r = 0; r < runs.length; r++) {
+      const run = runs[r]
+      if (run.count >= 35) continue
+
+      const isFirst = r === 0
+      const isLast = r === runs.length - 1
+      const isBoundary = isFirst || isLast
+      if (!isBoundary && run.count >= 15) continue
+      if (isBoundary && run.count >= 25) continue
+
+      let nearestMajor = majorRuns[0]
+      let minDist = Infinity
+      for (const m of majorRuns) {
+        const dist =
+          run.endIdx < m.startIdx
+            ? m.startIdx - run.endIdx
+            : run.startIdx > m.endIdx
+            ? run.startIdx - m.endIdx
+            : 0
+        if (dist < minDist) {
+          minDist = dist
+          nearestMajor = m
+        }
+      }
+
+      const offDiff = run.offset - nearestMajor.offset
+      const jumpThreshold = run.count < 15 ? 12_000 : 25_000
+      if (Math.abs(offDiff) <= jumpThreshold) continue
+
+      const shouldExclude =
+        run.count < 15 ||
+        (isFirst && offDiff > jumpThreshold) ||
+        (isLast && offDiff < -jumpThreshold) ||
+        minDist > 5
+
+      if (shouldExclude) {
+        for (let i = run.startIdx; i <= run.endIdx; i++) {
+          excluded.add(i)
         }
       }
     }
   }
 
-  // 2. O(N log N) Weighted LNDS over non-missing cue startMs via coordinate-compressed Fenwick tree
-  const presentStarts = entries.filter((e) => !e.missing).map((e) => e.p2.startMs)
+  // 2. O(N log N) LNDS over non-missing, non-excluded cue startMs via coordinate-compressed Fenwick tree
+  const presentStarts = entries
+    .filter((e, idx) => !e.missing && !excluded.has(idx))
+    .map((e) => e.p2.startMs)
+  if (presentStarts.length === 0) {
+    return { cues: pass2RawCues, fixedCount: 0 }
+  }
   const sortedStarts = Array.from(new Set(presentStarts)).sort((a, b) => a - b)
   const rankMap = new Map<number, number>(sortedStarts.map((v, idx) => [v, idx + 1]))
   const bitVal = new Array<number>(sortedStarts.length + 1).fill(0)
@@ -393,10 +434,10 @@ export function repairSplitOutputWithTags(
   let globalBestV = 0
   let globalBestI = -1
   for (let i = 0; i < n; i++) {
-    if (entries[i].missing) continue
+    if (entries[i].missing || excluded.has(i)) continue
     const r = rankMap.get(entries[i].p2.startMs)!
     const [bestPrevV, bestPrevI] = query(r)
-    const curV = bestPrevV + weights[i]
+    const curV = bestPrevV + 1
     prev[i] = bestPrevI
     update(r, curV, i)
     if (curV > globalBestV) {

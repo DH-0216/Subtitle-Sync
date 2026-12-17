@@ -1,5 +1,6 @@
 import type { AiProviderId } from '../shared/aiModels'
 import type { FileValidationItem } from '../shared/fileSanitizer'
+import type { SyncMode, SyncReferenceType } from '../shared/syncModes'
 
 export interface IElectronAPI {
   getPathForFile: (file: File) => string
@@ -97,7 +98,7 @@ export interface IElectronAPI {
       span?: string
     } | null>
     recommend: (videoPath: string, subPath: string) => Promise<{
-      mode: 'Standard' | 'Smart' | 'Split sync'
+      mode: SyncMode
       title: string
       hint: string
       type: 'warning' | 'success' | 'info'
@@ -113,14 +114,14 @@ export interface IElectronAPI {
       video: string
       sub: string
       out: string
-      mode: 'Standard' | 'Smart' | 'Split sync'
+      mode: SyncMode
       trackIndex?: number | null
       subFps?: number | null
-      referenceType?: 'audio' | 'embedded-sub' | 'external-sub'
+      referenceType?: SyncReferenceType
       referenceSubTrackIndex?: number | null
       referenceSubPath?: string | null
       skipIntroRecap?: boolean
-    }) => Promise<{ success: boolean; cancelled?: boolean }>
+    }) => Promise<{ success: boolean; out?: string; cancelled?: boolean; error?: string }>
     cancelSync: () => Promise<boolean>
     onEvent: (callback: (data: any) => void) => () => void
   }

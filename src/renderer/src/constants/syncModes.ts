@@ -1,7 +1,14 @@
 import { Zap, Search, Scissors, type LucideIcon } from 'lucide-react'
+import {
+  SYNC_MODE_META,
+  BATCH_SYNC_MODES,
+  type SyncMode,
+  type BatchSyncModeOption,
+  type SyncReferenceType
+} from '@shared/syncModes'
 
-export type SyncMode = 'Standard' | 'Smart' | 'Split sync'
-export type BatchSyncModeOption = 'Best Match' | SyncMode
+export type { SyncMode, BatchSyncModeOption, SyncReferenceType }
+export { BATCH_SYNC_MODES }
 
 export interface SyncModeConfig {
   id: SyncMode
@@ -10,30 +17,15 @@ export interface SyncModeConfig {
   icon: LucideIcon
 }
 
-export const SYNC_MODES: readonly SyncModeConfig[] = [
-  {
-    id: 'Standard',
-    title: 'Standard',
-    desc: 'Fast 1-pass alignment. Best for fixed time shift.',
-    icon: Zap
-  },
-  {
-    id: 'Smart',
-    title: 'Smart',
-    desc: '4-pass scoring algorithm. Fixes speed & fps drift.',
-    icon: Search
-  },
-  {
-    id: 'Split sync',
-    title: 'Split sync',
-    desc: 'Piecewise alignment for different cuts & TV ads.',
-    icon: Scissors
-  }
-]
+const SYNC_MODE_ICONS: Record<SyncMode, LucideIcon> = {
+  Standard: Zap,
+  Smart: Search,
+  'Split sync': Scissors
+}
 
-export const BATCH_SYNC_MODES: readonly { id: BatchSyncModeOption; label: string }[] = [
-  { id: 'Best Match', label: '✨ Best Match' },
-  { id: 'Standard', label: 'Standard' },
-  { id: 'Smart', label: 'Smart' },
-  { id: 'Split sync', label: 'Split Sync' }
-]
+export const SYNC_MODES: readonly SyncModeConfig[] = SYNC_MODE_META.map((meta) => ({
+  id: meta.id,
+  title: meta.title,
+  desc: meta.desc,
+  icon: SYNC_MODE_ICONS[meta.id]
+}))

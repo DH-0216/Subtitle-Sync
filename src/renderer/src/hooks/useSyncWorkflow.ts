@@ -5,7 +5,8 @@ import {
   isVideoFile,
   isSubtitleFile,
   getUnsupportedFileMessage,
-  getFileName
+  getFileName,
+  buildSyncedSubtitlePath
 } from '@shared/fileSanitizer'
 import { SubtitleItem } from '../components/Step2Subtitles'
 import { SyncMode, SyncReferenceType } from '../components/Step3Sync'
@@ -261,8 +262,7 @@ export function useSyncWorkflow(options: UseSyncWorkflowOptions = {}) {
       if (syncCancelledRef.current) break
       currentSubIndexRef.current = i
       const sub = subtitles[i]
-      const ext = sub.path.substring(sub.path.lastIndexOf('.'))
-      const outPath = sub.path.replace(new RegExp(`\\${ext}$`, 'i'), `.synced${ext}`)
+      const outPath = buildSyncedSubtitlePath(sub.path, syncMode, false, referenceType)
 
       addLog(`[SYNC] (${i + 1}/${subtitles.length}) Processing: ${sub.name}`)
 
@@ -283,7 +283,7 @@ export function useSyncWorkflow(options: UseSyncWorkflowOptions = {}) {
       }
       if (res?.success) {
         successCount++
-        const savedOut = (res as any)?.out || outPath
+        const savedOut = res?.out || outPath
         setLastOutputFile(savedOut)
         const folder = savedOut.substring(
           0,

@@ -8,12 +8,13 @@ import * as os from 'os'
 import { join, dirname } from 'path'
 import { getFfsubsyncPath, getFfmpegPath, killProcessTree, probeVideoFile } from './media'
 import { sanitizeOutputSrt, parseSrt, writeSrt, tagSrtCuesForSplit, repairSplitOutputWithTags } from './srtTools'
+import type { SyncMode } from '@shared/syncModes'
 
 export interface SyncOptions {
   video: string
   sub: string
   out: string
-  mode: 'Standard' | 'Smart' | 'Split sync'
+  mode: SyncMode
   trackIndex?: number | null
   subFps?: number | null
   referenceSubPath?: string | null
@@ -614,15 +615,38 @@ export class SyncEngine {
         return { success: false, score: null }
       }
 
-      // If Pass 1 did not rescale speed and dropped leading cues (< 0s), run Pass 2 on unclipped original cues
-      // so leading dialogue / cold opens are never lost before piecewise splitting.
+      // If Pass 1 dropped leading cues (< 0s), preserve them for Pass 2 cut alignment
+      // (directly via origCues when --gss wasn't used, or by restoring cues whose shifted endMs > 200ms).
       const pass1DroppedCues = origCues.length > 0 && pass1Cues.length < origCues.length
       const usingOrigCuesForPass2 = !usedGss && pass1DroppedCues
-      const pass2AnchorCues = usingOrigCuesForPass2 ? origCues : pass1Cues
+      let pass2AnchorCues = usingOrigCuesForPass2 ? origCues : pass1Cues
       if (usingOrigCuesForPass2) {
         this.onLog(
           `[SPLIT] Preserving ${origCues.length - pass1Cues.length} leading cue(s) clipped by Pass 1 global shift for Pass 2 cut alignment.`
         )
+      } else if (usedGss && pass1DroppedCues) {
+        const droppedCount = origCues.length - pass1Cues.length
+        const firstPass1Text = pass1Cues[0]?.text?.trim()
+        if (firstPass1Text && origCues[droppedCount]?.text?.trim() === firstPass1Text) {
+          const initialShiftMs = pass1Cues[0].startMs - origCues[droppedCount].startMs
+          const restoredLeading = origCues
+            .slice(0, droppedCount)
+            .filter((c) => c.endMs + initialShiftMs > 200)
+            .map((c) => {
+              const startMs = Math.max(0, Math.round(c.startMs + initialShiftMs))
+              const endMs = Math.max(startMs + 200, Math.round(c.endMs + initialShiftMs))
+              return { ...c, startMs, endMs }
+            })
+          if (restoredLeading.length > 0) {
+            pass2AnchorCues = [...restoredLeading, ...pass1Cues].map((c, idx) => ({
+              ...c,
+              index: idx + 1
+            }))
+            this.onLog(
+              `[SPLIT] Restored ${restoredLeading.length} leading cue(s) clipped at 00:00:00 by Pass 1 speed alignment.`
+            )
+          }
+        }
       }
 
       // Compute dynamic Pass 2 search window from reference vs. Pass-2-input subtitle runtime difference

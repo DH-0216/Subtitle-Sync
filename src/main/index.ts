@@ -45,10 +45,12 @@ import {
   isVideoFile,
   isSubtitleFile,
   getUnsupportedFileMessage,
+  buildSyncedSubtitlePath,
   SUPPORTED_VIDEO_EXTENSIONS,
   SUPPORTED_SUBTITLE_EXTENSIONS,
   FileValidationItem
 } from '@shared/fileSanitizer'
+import type { SyncMode, SyncReferenceType } from '@shared/syncModes'
 
 // Prevent unhandled errors (e.g. offline network sockets, unexpected stream breaks) from crashing the application
 process.on('uncaughtException', (err) => {
@@ -815,10 +817,10 @@ app.whenReady().then(() => {
     video: string
     sub: string
     out: string
-    mode: 'Standard' | 'Smart' | 'Split sync'
+    mode: SyncMode
     trackIndex?: number | null
     subFps?: number | null
-    referenceType?: 'audio' | 'embedded-sub' | 'external-sub'
+    referenceType?: SyncReferenceType
     referenceSubTrackIndex?: number | null
     referenceSubPath?: string | null
     skipIntroRecap?: boolean
@@ -833,9 +835,6 @@ app.whenReady().then(() => {
     if (params.referenceSubPath) {
       params.referenceSubPath = cleanPathString(params.referenceSubPath)
     }
-
-    // Auto-increment (1), (2), etc. if output file already exists
-    params.out = getUniqueFilePath(params.out)
 
     const logCb = (line: string) => {
       event.sender.send('sync:event', { type: 'log', message: line, job: 'sync' })
@@ -930,10 +929,20 @@ app.whenReady().then(() => {
       } catch {}
     }
 
+    // Auto-increment (1), (2), etc. if output file already exists
+    const finalOutPath = getUniqueFilePath(
+      buildSyncedSubtitlePath(
+        params.sub,
+        params.mode,
+        Boolean(tempTrimmedSubPath),
+        params.referenceType
+      )
+    )
     const currentEngine = new SyncEngine(logCb, statusCb, progressCb)
     activeSyncEngine = currentEngine
     const engineParams = {
       ...params,
+      out: finalOutPath,
       sub: effectiveSubPath,
       referenceSubPath: resolvedRefSubPath
     }
@@ -949,9 +958,9 @@ app.whenReady().then(() => {
       }
 
       if (currentEngine.isCancelled() || (activeSyncEngine && activeSyncEngine.isCancelled())) {
-        if (params.out && fs.existsSync(params.out)) {
+        if (finalOutPath && fs.existsSync(finalOutPath)) {
           try {
-            fs.unlinkSync(params.out)
+            fs.unlinkSync(finalOutPath)
           } catch (e) {}
         }
         if (activeSyncEngine === currentEngine) {
@@ -962,9 +971,9 @@ app.whenReady().then(() => {
 
       const isOutValid = Boolean(
         result.success &&
-        params.out &&
-        fs.existsSync(params.out) &&
-        fs.statSync(params.out).size > 0
+        finalOutPath &&
+        fs.existsSync(finalOutPath) &&
+        fs.statSync(finalOutPath).size > 0
       )
 
       if (isOutValid) {
@@ -972,16 +981,16 @@ app.whenReady().then(() => {
           type: 'done',
           success: true,
           score: result.score,
-          output: params.out
+          output: finalOutPath
         })
         if (activeSyncEngine === currentEngine) {
           activeSyncEngine = null
         }
-        return { success: true, out: params.out }
+        return { success: true, out: finalOutPath }
       } else {
-        if (params.out && fs.existsSync(params.out) && fs.statSync(params.out).size === 0) {
+        if (finalOutPath && fs.existsSync(finalOutPath) && fs.statSync(finalOutPath).size === 0) {
           try {
-            fs.unlinkSync(params.out)
+            fs.unlinkSync(finalOutPath)
           } catch (e) {}
         }
         event.sender.send('sync:event', {
