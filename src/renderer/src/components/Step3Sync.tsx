@@ -1,11 +1,21 @@
 import React from 'react'
-import { Zap, Search, Scissors, RefreshCw, Sparkles, Volume2, FileText, FolderOpen, X } from 'lucide-react'
+import { RefreshCw, Sparkles, Volume2, FileText, FolderOpen, X, Info, AlertCircle } from 'lucide-react'
 import { StepCard } from './common/StepCard'
 import { Step3ActionFooter } from './common/Step3ActionFooter'
 import { SubtitleTrack } from './Step1Video'
+import { SYNC_MODES, SyncMode } from '../constants/syncModes'
 
-export type SyncMode = 'Standard' | 'Smart' | 'Split sync'
+export type { SyncMode }
 export type SyncReferenceType = 'audio' | 'embedded-sub' | 'external-sub'
+
+function renderAlternativeModes(activeMode: SyncMode): React.ReactNode {
+  const others = SYNC_MODES.filter((m) => m.id !== activeMode).map((m) => m.id)
+  return (
+    <>
+      <strong className="font-bold keep-bold">&quot;{others[0]}&quot;</strong> or <strong className="font-bold keep-bold">&quot;{others[1]}&quot;</strong> mode
+    </>
+  )
+}
 
 export interface RecommendationData {
   mode: SyncMode
@@ -14,6 +24,8 @@ export interface RecommendationData {
   type: 'warning' | 'success' | 'info'
   recapInfo?: {
     cueCount: number
+    startMs?: number
+    startTimeStr?: string
     endMs: number
     endTimeStr: string
   } | null
@@ -73,26 +85,6 @@ export const Step3Sync: React.FC<Step3SyncProps> = ({
 }) => {
   const textSubTracks = subtitleTracks.filter((t) => t.isText)
   const hasTextSubTracks = textSubTracks.length > 0
-  const modes: { id: SyncMode; title: string; desc: string; icon: any }[] = [
-    {
-      id: 'Standard',
-      title: 'Standard',
-      desc: 'Fast 1-pass alignment. Best for fixed time shift.',
-      icon: Zap
-    },
-    {
-      id: 'Smart',
-      title: 'Smart',
-      desc: '4-pass scoring algorithm. Fixes speed & fps drift.',
-      icon: Search
-    },
-    {
-      id: 'Split sync',
-      title: 'Split sync',
-      desc: 'Piecewise alignment for different cuts & TV ads.',
-      icon: Scissors
-    }
-  ]
 
   return (
     <StepCard
@@ -104,63 +96,69 @@ export const Step3Sync: React.FC<Step3SyncProps> = ({
       {/* Analysis & Mode Recommendation Banner */}
       {recommendation && unlocked && (
         <div
-          className={`mb-4 p-4 rounded-xl border transition-all duration-300 shadow-xs flex flex-col gap-2.5 ${
-            recommendation.type === 'warning'
-              ? 'bg-amber-50/90 border-amber-300/80 text-amber-950 dark:bg-amber-950/30 dark:border-amber-500/30 dark:text-amber-200'
-              : recommendation.type === 'success'
-              ? 'bg-emerald-50/90 border-emerald-300/80 text-emerald-950 dark:bg-emerald-950/30 dark:border-emerald-500/30 dark:text-emerald-200'
-              : 'bg-blue-50/90 border-blue-200 text-blue-950 dark:bg-blue-950/30 dark:border-blue-500/30 dark:text-blue-200'
+          className={`mb-4 p-4 rounded-xl border bg-app-card-inner border-app-card-inner-border transition-all duration-300 shadow-xs flex flex-col gap-2.5 ${
+            userSelectedMode && syncMode !== recommendation.mode
+              ? 'text-amber-600 dark:text-amber-400'
+              : 'text-emerald-600 dark:text-emerald-400'
           }`}
         >
-          <div className="font-bold text-xs sm:text-sm flex items-start gap-2 leading-snug">
-            <span className="w-5 shrink-0 text-center text-sm leading-none">
-              {recommendation.type === 'warning' ? '⚡' : recommendation.type === 'success' ? '✅' : '🎬'}
-            </span>
-            <span className="font-semibold">{recommendation.title.replace(/^[⚡✅🎬💡⚠️]\s*/, '')}</span>
-          </div>
-
-          <div className="text-xs text-app-text flex items-start gap-2 leading-relaxed">
-            <span className="w-5 shrink-0 text-center text-sm leading-none">💡</span>
-            <span>{recommendation.hint.replace(/^💡\s*/, '')}</span>
-          </div>
-
-          <div className="text-[11px] font-medium text-app-text-muted flex items-start gap-2 leading-relaxed">
-            <span className="w-5 shrink-0 text-center text-sm leading-none">🎯</span>
+          <div className="text-xs font-normal flex items-start gap-2 leading-relaxed">
+            {userSelectedMode && syncMode !== recommendation.mode ? (
+              <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
+            ) : (
+              <Info className="w-4 h-4 mt-0.5 shrink-0" />
+            )}
             <div>
               {!userSelectedMode ? (
                 <span>
-                  Automatically selected &quot;{recommendation.mode}&quot; according to recommendation.{' '}
-                  {recommendation.mode === 'Split sync'
-                    ? 'If it does not fix the subtitle, try "Smart" mode or check if the audio track matches.'
-                    : "If it does not fix the subtitle, try again and select the 'Split sync' option."}
+                  Automatically selected <strong className="font-bold keep-bold">&quot;{recommendation.mode}&quot;</strong> according to recommendation. If it does not fix the subtitle, try{' '}
+                  {renderAlternativeModes(recommendation.mode)} or check if the audio track matches.
                 </span>
               ) : (
                 <span>
-                  Selected &quot;{syncMode}&quot;
-                  {recommendation.mode && recommendation.mode !== syncMode ? ` (Recommended: "${recommendation.mode}")` : ''}.{' '}
-                  {syncMode === 'Split sync'
-                    ? 'If it does not fix the subtitle, try "Smart" mode or verify the audio track.'
-                    : "If it does not fix the subtitle, try again and select the 'Split sync' option."}
+                  Selected <strong className="font-bold keep-bold">&quot;{syncMode}&quot;</strong>
+                  {recommendation.mode && recommendation.mode !== syncMode ? (
+                    <>
+                      {' '}
+                      (Recommended: <strong className="font-bold keep-bold">&quot;{recommendation.mode}&quot;</strong>)
+                    </>
+                  ) : (
+                    ''
+                  )}
+                  . If it does not fix the subtitle, try {renderAlternativeModes(syncMode)} or verify the audio track.
                 </span>
               )}
             </div>
           </div>
 
-          {recommendation.recapInfo && setSkipIntroRecap && (
-            <label className="mt-1 pt-2 border-t border-current/15 flex items-center gap-2 text-xs cursor-pointer select-none">
-              <input
-                type="checkbox"
-                disabled={isSyncing}
-                checked={skipIntroRecap}
-                onChange={(e) => setSkipIntroRecap(e.target.checked)}
-                className="rounded border-app-card-border text-blue-600 focus:ring-blue-500 cursor-pointer"
-              />
-              <span>
-                Intro recap detected in subtitle (Cues 1–{recommendation.recapInfo.cueCount}, ends {recommendation.recapInfo.endTimeStr}) —{' '}
-                <strong>Check to remove</strong> if your video has no recap.
-              </span>
-            </label>
-          )}
+          <div className="text-xs font-normal text-app-text-muted flex items-start gap-2 leading-relaxed">
+            <Info className="w-4 h-4 mt-0.5 shrink-0 text-app-text-muted" />
+            <div>
+              <strong className="font-bold keep-bold text-app-text">Sync Reference:</strong>{' '}
+              <strong className="font-bold keep-bold text-app-text">Video Audio Track</strong> syncs to spoken audio,{' '}
+              <strong className="font-bold keep-bold text-app-text">Embedded Subtitle</strong> uses a built-in video subtitle (select this for higher accuracy if its timing is already correct), and{' '}
+              <strong className="font-bold keep-bold text-app-text">Reference .srt</strong> uses another synced .srt file.
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Intro Recap Detection Option */}
+      {recommendation?.recapInfo && setSkipIntroRecap && unlocked && (
+        <div className="mb-4 p-3 rounded-xl border bg-app-card-inner border-app-card-inner-border text-app-text transition-colors">
+          <label className="flex items-center gap-2 text-xs cursor-pointer select-none">
+            <input
+              type="checkbox"
+              disabled={isSyncing}
+              checked={skipIntroRecap}
+              onChange={(e) => setSkipIntroRecap(e.target.checked)}
+              className="w-4 h-4 shrink-0 rounded border-app-card-border text-blue-600 focus:ring-blue-500 cursor-pointer"
+            />
+            <span>
+              Intro recap detected in subtitle ({recommendation.recapInfo.startTimeStr ?? '00:00:00'}–{recommendation.recapInfo.endTimeStr}) —{' '}
+              <strong>Check to remove</strong> if your video has no recap.
+            </span>
+          </label>
         </div>
       )}
 
@@ -288,7 +286,7 @@ export const Step3Sync: React.FC<Step3SyncProps> = ({
 
       {/* Mode Cards */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mb-4">
-        {modes.map((m) => {
+        {SYNC_MODES.map((m) => {
           const Icon = m.icon
           const selected = syncMode === m.id
           const isRec = recommendedMode === m.id

@@ -3,7 +3,6 @@ import {
   RefreshCw,
   FileDown,
   Sparkles,
-  Languages,
   FolderPlus,
   FilePlus,
   Play,
@@ -22,13 +21,16 @@ import {
 } from 'lucide-react'
 import { ProgressBar } from '../components/common/ProgressBar'
 import { StepCard } from '../components/common/StepCard'
-import { WhisperModelSelector, LanguageSelector } from '../components/common'
+import { WhisperModelSelector, LanguageSelector, SegmentedTabs } from '../components/common'
 import { SyncMode } from '../components/Step3Sync'
 import { BatchOperationType, BatchItem, BatchSyncMode, BatchSyncReferenceMode } from '../hooks/useBatchWorkflow'
 import { cleanPathString } from '@shared/fileSanitizer'
 import { WhisperModelItem } from '../components/Step2Generate'
 import { useBatchWorkflow } from '../hooks/useBatchWorkflow'
 import { useMediaStore, useSettingsStore, useUIStore, useWhisperStore } from '../store'
+import { BATCH_FEATURES } from '../constants/features'
+import { BATCH_SYNC_MODES } from '../constants/syncModes'
+import { EXTRACT_TRACK_OPTIONS, EMBEDDED_TRACK_OPTIONS } from '../constants/trackLanguages'
 
 export interface BatchViewProps {
   workflow?: ReturnType<typeof useBatchWorkflow>
@@ -208,100 +210,44 @@ export const BatchView: React.FC<BatchViewProps> = (props) => {
       {/* 1. Operation Mode Switcher Ribbon */}
       <div className="bg-app-card border border-app-card-border rounded-xl p-3 shadow-xs transition-colors">
         <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 min-w-0">
-          <div className="flex items-center gap-0.5 p-0.5 bg-app-card-inner border border-app-card-inner-border rounded-lg shrink-0">
-            <button
-              type="button"
-              disabled={isProcessing}
-              onClick={() => setBatchMode('sync')}
-              className={`h-7 flex items-center gap-1.5 px-2.5 rounded-md text-[11px] font-semibold whitespace-nowrap shrink-0 transition-colors select-none ${
-                batchMode === 'sync'
-                  ? 'bg-app-primary text-app-primary-fg shadow-xs font-bold'
-                  : 'text-app-text-muted hover:text-app-text hover:bg-app-card-inner-hover'
-              } ${isProcessing ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'}`}
-            >
-              <RefreshCw className="w-3 h-3 shrink-0" />
-              <span>Synchronize</span>
-            </button>
-
-            <button
-              type="button"
-              disabled={isProcessing}
-              onClick={() => setBatchMode('extract')}
-              className={`h-7 flex items-center gap-1.5 px-2.5 rounded-md text-[11px] font-semibold whitespace-nowrap shrink-0 transition-colors select-none ${
-                batchMode === 'extract'
-                  ? 'bg-app-primary text-app-primary-fg shadow-xs font-bold'
-                  : 'text-app-text-muted hover:text-app-text hover:bg-app-card-inner-hover'
-              } ${isProcessing ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'}`}
-            >
-              <FileDown className="w-3 h-3 shrink-0" />
-              <span>Extract</span>
-            </button>
-
-            <button
-              type="button"
-              disabled={isProcessing}
-              onClick={() => setBatchMode('generate')}
-              className={`h-7 flex items-center gap-1.5 px-2.5 rounded-md text-[11px] font-semibold whitespace-nowrap shrink-0 transition-colors select-none ${
-                batchMode === 'generate'
-                  ? 'bg-app-primary text-app-primary-fg shadow-xs font-bold'
-                  : 'text-app-text-muted hover:text-app-text hover:bg-app-card-inner-hover'
-              } ${isProcessing ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'}`}
-            >
-              <Sparkles className="w-3 h-3 shrink-0" />
-              <span>Generate (Whisper)</span>
-            </button>
-
-            <button
-              type="button"
-              disabled={isProcessing}
-              onClick={() => setBatchMode('translate')}
-              className={`h-7 flex items-center gap-1.5 px-2.5 rounded-md text-[11px] font-semibold whitespace-nowrap shrink-0 transition-colors select-none ${
-                batchMode === 'translate'
-                  ? 'bg-app-primary text-app-primary-fg shadow-xs font-bold'
-                  : 'text-app-text-muted hover:text-app-text hover:bg-app-card-inner-hover'
-              } ${isProcessing ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'}`}
-            >
-              <Languages className="w-3 h-3 shrink-0" />
-              <span>Translate (AI)</span>
-            </button>
-          </div>
+          <SegmentedTabs
+            items={BATCH_FEATURES.map((f) => ({
+              id: f.id,
+              label: f.batchLabel ?? f.label,
+              icon: f.icon,
+              badge: f.badge
+            }))}
+            activeId={batchMode}
+            onSelect={setBatchMode}
+            disabled={isProcessing}
+            size="md"
+          />
 
           <div className="text-[11px] text-app-text-muted hidden md:flex items-center gap-1.5 min-w-0 shrink overflow-hidden pr-3 sm:pr-4">
             <Layers className="w-3.5 h-3.5 text-brand-500 shrink-0" />
             <span className="truncate">
-              {batchMode === 'sync' && 'Align series episodes with subtitles'}
-              {batchMode === 'extract' && 'Extract embedded subtitle tracks from video files'}
-              {batchMode === 'generate' && 'Transcribe speech with Whisper AI'}
-              {batchMode === 'translate' && 'Translate subtitles with AI'}
+              {BATCH_FEATURES.find((f) => f.id === batchMode)?.batchDesc}
             </span>
           </div>
         </div>
+      </div>
 
-        {/* Batch Parameters Bar */}
-        <div className="mt-3 pt-3 border-t border-app-card-border flex flex-wrap items-center justify-between gap-3 text-xs">
+      {/* Batch Parameters Bar */}
+      <div className="bg-app-card border border-app-card-border rounded-xl p-3 shadow-xs transition-colors">
+        <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
           {batchMode === 'sync' && (
-            <div className="flex flex-wrap items-center gap-x-6 gap-y-2.5">
+            <div className="flex flex-wrap items-center gap-x-6 gap-y-3.5">
               <div className="flex items-center gap-3">
-                <span className="font-semibold text-app-text flex items-center gap-1.5">
-                  <Sliders className="w-3.5 h-3.5 text-brand-500" /> Sync Engine Mode:
+                <span className="text-[13px] font-semibold text-app-text flex items-center gap-1.5">
+                  <Sliders className="w-4 h-4 text-brand-500" /> Sync Engine Mode:
                 </span>
-                <div className="flex items-center gap-0.5 p-0.5 bg-app-card-inner border border-app-card-inner-border rounded-lg shrink-0">
-                  {(['Best Match', 'Standard', 'Smart', 'Split sync'] as BatchSyncMode[]).map((mode) => (
-                    <button
-                      key={mode}
-                      type="button"
-                      disabled={isProcessing}
-                      onClick={() => setSyncMode(mode)}
-                      className={`h-7 px-3 text-[11px] font-semibold rounded-md whitespace-nowrap flex items-center justify-center transition-colors select-none ${
-                        syncMode === mode
-                          ? 'bg-app-primary text-app-primary-fg shadow-xs font-bold'
-                          : 'text-app-text-muted hover:text-app-text hover:bg-app-card-inner-hover'
-                      } ${isProcessing ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'}`}
-                    >
-                      {mode === 'Best Match' ? '✨ Best Match' : mode === 'Split sync' ? 'Split Sync' : mode}
-                    </button>
-                  ))}
-                </div>
+                <SegmentedTabs
+                  items={BATCH_SYNC_MODES}
+                  activeId={syncMode}
+                  onSelect={setSyncMode}
+                  disabled={isProcessing}
+                  size="sm"
+                />
                 <span className="text-app-text-muted text-[11px] hidden sm:inline">
                   (Best Match: Automatically detects optimal engine per episode)
                 </span>
@@ -326,9 +272,9 @@ export const BatchView: React.FC<BatchViewProps> = (props) => {
                   disabled={isProcessing}
                   checked={skipIntroRecap}
                   onChange={(e) => setSkipIntroRecap(e.target.checked)}
-                  className="w-3.5 h-3.5 rounded text-blue-600 focus:ring-0 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                  className="w-4 h-4 shrink-0 rounded text-blue-600 focus:ring-0 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
                 />
-                <span>Skip intro recap (if detected)</span>
+                <span>Skip intro recap (if detected in subtitle — check if your video has no recap)</span>
               </label>
             </div>
           )}
@@ -343,16 +289,11 @@ export const BatchView: React.FC<BatchViewProps> = (props) => {
                   onChange={(e) => setExtractTrackOption?.(e.target.value)}
                   className="bg-app-input border border-app-input-border text-app-text text-xs rounded-md px-2 py-1 focus:outline-hidden cursor-pointer"
                 >
-                  <option value="en">English (Primary / Fallback to Default)</option>
-                  <option value="auto">Default / Primary Track</option>
-                  <option value="all">All Text Tracks (Extract All)</option>
-                  <option value="es">Spanish</option>
-                  <option value="fr">French</option>
-                  <option value="de">German</option>
-                  <option value="ja">Japanese</option>
-                  <option value="si">Sinhala</option>
-                  <option value="ta">Tamil</option>
-                  <option value="hi">Hindi</option>
+                  {EXTRACT_TRACK_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
                 </select>
               </div>
 
@@ -446,12 +387,11 @@ export const BatchView: React.FC<BatchViewProps> = (props) => {
                     onChange={(e) => setPreferredTrackLang(e.target.value)}
                     className="bg-app-input border border-app-input-border text-app-text text-xs rounded-md px-2 py-1 focus:outline-hidden"
                   >
-                    <option value="en">English (Primary)</option>
-                    <option value="auto">Auto / Default Track</option>
-                    <option value="es">Spanish</option>
-                    <option value="fr">French</option>
-                    <option value="de">German</option>
-                    <option value="ja">Japanese</option>
+                    {EMBEDDED_TRACK_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
                   </select>
                 </div>
               )}

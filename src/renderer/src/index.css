@@ -44,6 +44,11 @@
   font-weight: 400 !important;
 }
 
+.keep-bold,
+.dark .keep-bold {
+  font-weight: 700 !important;
+}
+
 /* Theme-adaptive sleek scrollbar */
 ::-webkit-scrollbar {
   width: 7px;

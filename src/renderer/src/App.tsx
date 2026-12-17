@@ -3,6 +3,7 @@ import toast, { Toaster } from 'react-hot-toast'
 import { Header } from './components/Header'
 import { Footer } from './components/Footer'
 import { Sidebar } from './components/Sidebar'
+import { getFeatureConfig } from './constants/features'
 import { SubtitleAction } from './components/SubtitleModeSelector'
 import { SyncView, ExtractView, TranslateView, GenerateView, BatchView } from './views'
 import { ActivityConsole, LogEntry, LogCategory } from './components/ActivityConsole'
@@ -161,11 +162,24 @@ export default function App() {
       setIsOnline(online)
       if (!showToast) return
       if (online) {
-        toast.success('Internet connection restored!', { duration: 3500, icon: '🌐' })
+        toast.success('Internet connection restored!', {
+          duration: 3500,
+          icon: '🌐',
+          style: {
+            background: '#0F2922',
+            color: '#D1FAE5',
+            border: '1px solid #059669'
+          }
+        })
       } else {
         toast('You are now in Offline Mode. Subtitle sync and movie transcription run 100% locally!', {
           duration: 5500,
-          icon: '📡'
+          icon: '📡',
+          style: {
+            background: '#271A0C',
+            color: '#FDE68A',
+            border: '1px solid #B45309'
+          }
         })
       }
     }
@@ -426,19 +440,7 @@ export default function App() {
           currentAction={subtitleAction}
           onSelectAction={(action) => {
             setSubtitleAction(action)
-            addLog(
-              `[WORKFLOW] Switched to: ${
-                action === 'sync'
-                  ? 'Synchronize Subtitle'
-                  : action === 'extract'
-                  ? 'Extract Subtitle'
-                  : action === 'generate'
-                  ? 'Generate Subtitle (Whisper AI)'
-                  : action === 'translate'
-                  ? 'Translate Subtitle (Cloud AI)'
-                  : 'Batch Process'
-              }`
-            )
+            addLog(`[WORKFLOW] Switched to: ${getFeatureConfig(action).logLabel}`)
           }}
           engineReady={engineReady}
           isOnline={isOnline}

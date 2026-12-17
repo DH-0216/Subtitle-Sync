@@ -266,6 +266,221 @@ export function sanitizeOutputSrt(filePath: string): boolean {
 }
 
 /**
+ * Tags each cue's text with its Pass-1 index `[#idx]` so Split Sync output
+ * (which ffsubsync sorts by timestamp) can be mapped back to exact original cue order.
+ */
+export function tagSrtCuesForSplit(cues: SrtCue[]): SrtCue[] {
+  return cues.map((c, idx) => ({
+    ...c,
+    index: idx + 1,
+    text: `[#${idx}] ${c.text}`
+  }))
+}
+
+/**
+ * Restores original chronological order from tagged Split Sync output and repairs
+ * any out-of-order / jumped cues (e.g. unmatched intro recaps or outros shifted
+ * backwards/forwards into the episode) using O(N log N) Weighted Cue-Level LNDS.
+ *
+ * Small runs (< 50 cues) whose offset jumped > 10s away from an adjacent large Act
+ * (>= 50 cues) are downweighted so a jumped outro/recap cannot steal cues from a
+ * real Act, while real cuts between large Acts never discard an entire Act.
+ */
+export function repairSplitOutputWithTags(
+  pass1Cues: SrtCue[],
+  pass2RawCues: SrtCue[]
+): { cues: SrtCue[]; fixedCount: number } {
+  if (pass1Cues.length === 0 || pass2RawCues.length === 0) {
+    return { cues: pass2RawCues, fixedCount: 0 }
+  }
+
+  const restored: (SrtCue | null)[] = new Array(pass1Cues.length).fill(null)
+  for (const c of pass2RawCues) {
+    const m = c.text.match(/^\[#(\d+)\]\s*([\s\S]*)$/)
+    if (!m) continue
+    const idx = parseInt(m[1], 10)
+    if (idx >= 0 && idx < pass1Cues.length) {
+      restored[idx] = {
+        index: idx + 1,
+        startMs: c.startMs,
+        endMs: c.endMs,
+        text: pass1Cues[idx].text
+      }
+    }
+  }
+
+  // Keep every input cue in entries (even if ffsubsync dropped it, e.g. < 0s) so no valid dialogue disappears
+  const entries: { p1: SrtCue; p2: SrtCue; missing: boolean }[] = pass1Cues.map((p1, i) => {
+    const p2 = restored[i]
+    return p2
+      ? { p1, p2, missing: false }
+      : { p1, p2: p1, missing: true }
+  })
+  const n = entries.length
+  if (entries.every((e) => e.missing)) {
+    return { cues: pass2RawCues, fixedCount: 0 }
+  }
+
+  // 1. Group contiguous non-missing cues sharing a similar offset (+/-2500ms) into runs
+  interface OffsetRun {
+    startIdx: number
+    endIdx: number
+    count: number
+    offset: number
+  }
+  const runs: OffsetRun[] = []
+  for (let i = 0; i < n; i++) {
+    if (entries[i].missing) continue
+    const off = entries[i].p2.startMs - entries[i].p1.startMs
+    const prevRun = runs[runs.length - 1]
+    if (prevRun && prevRun.endIdx === i - 1 && Math.abs(off - prevRun.offset) <= 2500) {
+      prevRun.endIdx = i
+      prevRun.count++
+    } else {
+      runs.push({ startIdx: i, endIdx: i, count: 1, offset: off })
+    }
+  }
+
+  // Downweight only boundary outlier runs (< 45 cues at start/end) or tiny interior glitches (< 15 cues)
+  // that jumped > 30s away from an adjacent large Act (>= 50 cues), so real 15-49 cue scenes stay intact.
+  const weights = new Array<number>(n).fill(1.0)
+  for (let r = 0; r < runs.length; r++) {
+    const isBoundary = r === 0 || r === runs.length - 1
+    const smallLimit = isBoundary ? 45 : 15
+    if (runs[r].count < smallLimit) {
+      const prevLarge =
+        r > 0 && runs[r - 1].count >= 50 && Math.abs(runs[r].offset - runs[r - 1].offset) > 30_000
+      const nextLarge =
+        r + 1 < runs.length &&
+        runs[r + 1].count >= 50 &&
+        Math.abs(runs[r].offset - runs[r + 1].offset) > 30_000
+      if (prevLarge || nextLarge) {
+        for (let i = runs[r].startIdx; i <= runs[r].endIdx; i++) {
+          weights[i] = 0.2
+        }
+      }
+    }
+  }
+
+  // 2. O(N log N) Weighted LNDS over non-missing cue startMs via coordinate-compressed Fenwick tree
+  const presentStarts = entries.filter((e) => !e.missing).map((e) => e.p2.startMs)
+  const sortedStarts = Array.from(new Set(presentStarts)).sort((a, b) => a - b)
+  const rankMap = new Map<number, number>(sortedStarts.map((v, idx) => [v, idx + 1]))
+  const bitVal = new Array<number>(sortedStarts.length + 1).fill(0)
+  const bitIdx = new Array<number>(sortedStarts.length + 1).fill(-1)
+  const prev = new Array<number>(n).fill(-1)
+
+  const query = (r: number): [number, number] => {
+    let bestV = 0
+    let bestI = -1
+    for (; r > 0; r -= r & -r) {
+      if (bitVal[r] > bestV) {
+        bestV = bitVal[r]
+        bestI = bitIdx[r]
+      }
+    }
+    return [bestV, bestI]
+  }
+  const update = (r: number, val: number, idx: number) => {
+    for (; r < bitVal.length; r += r & -r) {
+      if (val > bitVal[r]) {
+        bitVal[r] = val
+        bitIdx[r] = idx
+      }
+    }
+  }
+
+  let globalBestV = 0
+  let globalBestI = -1
+  for (let i = 0; i < n; i++) {
+    if (entries[i].missing) continue
+    const r = rankMap.get(entries[i].p2.startMs)!
+    const [bestPrevV, bestPrevI] = query(r)
+    const curV = bestPrevV + weights[i]
+    prev[i] = bestPrevI
+    update(r, curV, i)
+    if (curV > globalBestV) {
+      globalBestV = curV
+      globalBestI = i
+    }
+  }
+
+  const keep = new Set<number>()
+  for (let cur = globalBestI; cur !== -1; cur = prev[cur]) {
+    keep.add(cur)
+  }
+
+  // 3. Repair non-kept (and Pass-2-dropped) cues using the closer kept neighbor's offset
+  const out: (SrtCue | null)[] = entries.map((e, idx) =>
+    e.missing ? null : { ...e.p2, index: idx + 1 }
+  )
+  let fixedCount = 0
+  let lastKeptOrRepairedStart = 0
+
+  for (let i = 0; i < n; i++) {
+    if (keep.has(i)) {
+      lastKeptOrRepairedStart = out[i]!.startMs
+      continue
+    }
+
+    let prevIdx = i - 1
+    while (prevIdx >= 0 && !keep.has(prevIdx)) prevIdx--
+    let nextIdx = i + 1
+    while (nextIdx < n && !keep.has(nextIdx)) nextIdx++
+
+    let anchorOffset = 0
+    if (prevIdx >= 0 && nextIdx < n) {
+      const distP = Math.abs(entries[i].p1.startMs - entries[prevIdx].p1.startMs)
+      const distN = Math.abs(entries[nextIdx].p1.startMs - entries[i].p1.startMs)
+      const chosen = distP <= distN ? prevIdx : nextIdx
+      anchorOffset = entries[chosen].p2.startMs - entries[chosen].p1.startMs
+    } else if (prevIdx >= 0) {
+      anchorOffset = entries[prevIdx].p2.startMs - entries[prevIdx].p1.startMs
+    } else if (nextIdx < n) {
+      anchorOffset = entries[nextIdx].p2.startMs - entries[nextIdx].p1.startMs
+    }
+
+    const dur = Math.max(500, entries[i].p1.endMs - entries[i].p1.startMs)
+    const rawStartMs = Math.round(entries[i].p1.startMs + anchorOffset)
+
+    // Only omit a cue that Pass 2 dropped when its anchored end time truly lies before 00:00:00 (e.g. pre-episode recap)
+    if (entries[i].missing && rawStartMs + dur <= 0) {
+      continue
+    }
+
+    let startMs = Math.max(0, rawStartMs)
+    if (i > 0) {
+      startMs = Math.max(startMs, lastKeptOrRepairedStart)
+    }
+    let endMs = startMs + dur
+    if (nextIdx < n) {
+      const ceiling = entries[nextIdx].p2.startMs
+      startMs = Math.min(startMs, ceiling)
+      endMs = startMs + dur
+      // Keep endMs before kept nextIdx so cleanAndSortCues never pushes valid synced dialogue late
+      if (ceiling - startMs >= 450 && endMs > ceiling - 50) {
+        endMs = ceiling - 50
+      }
+    }
+
+    out[i] = {
+      index: 0,
+      startMs,
+      endMs: Math.max(startMs + 1, endMs),
+      text: entries[i].p1.text
+    }
+    lastKeptOrRepairedStart = startMs
+    fixedCount++
+  }
+
+  const finalCues = out
+    .filter((c): c is SrtCue => c !== null)
+    .map((c, idx) => ({ ...c, index: idx + 1 }))
+
+  return { cues: finalCues, fixedCount }
+}
+
+/**
  * Removes runaway hallucination loops where Whisper repeats dialogue
  * due to background music, ambient sound, or 30-second window context carryover.
  */
@@ -372,6 +587,8 @@ export function getUniqueFilePath(targetPath: string): string {
 
 export interface LeadingRecapInfo {
   cueCount: number
+  startMs: number
+  startTimeStr: string
   endMs: number
   endTimeStr: string
 }
@@ -450,13 +667,16 @@ export function detectLeadingRecap(cues: SrtCue[]): LeadingRecapInfo | null {
 
   // Require at least 3 cues and >= 20s duration (unless explicit recap keyword + >= 3 cues)
   if (endIdx < 3) return null
+  const startMs = cues[0].startMs
   const endMs = cues[endIdx - 1].endMs
-  const spanMs = endMs - cues[0].startMs
+  const spanMs = endMs - startMs
   if (!hasExplicitRecapKeyword && spanMs < 20_000) return null
   if (cues.length - endIdx < 10) return null
 
   return {
     cueCount: endIdx,
+    startMs,
+    startTimeStr: formatHms(startMs),
     endMs,
     endTimeStr: formatHms(endMs)
   }
