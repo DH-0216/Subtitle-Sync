@@ -3,7 +3,7 @@ import { join, basename } from 'path'
 import * as fs from 'fs'
 import { probeVideoFile, findBinary, getSubtitleSyncDetails } from './media'
 import { SyncEngine } from './syncEngine'
-import { parseSrt, getUniqueFilePath, detectLeadingRecap, createRecapTrimmedSrt } from './srtTools'
+import { parseSrt, getUniqueFilePath, detectLeadingRecap, createRecapTrimmedSrt, readSubtitleFile } from './srtTools'
 import { analyzeRecommendation } from './recommender'
 import {
   getWhisperModelPath,
@@ -771,7 +771,7 @@ app.whenReady().then(() => {
       if (!subPath || !fs.existsSync(subPath)) return null
       const stat = fs.statSync(subPath)
       if (!stat.isFile() || stat.size === 0) return null
-      const content = fs.readFileSync(subPath, 'utf-8')
+      const content = readSubtitleFile(subPath)
       const cues = parseSrt(content)
       const details = getSubtitleSyncDetails(subPath, cues, content)
       return {
@@ -793,7 +793,7 @@ app.whenReady().then(() => {
       const videoPath = cleanPathString(rawVideoPath)
       const subPath = cleanPathString(rawSubPath)
       const probeRes = await probeVideoFile(videoPath)
-      const content = fs.readFileSync(subPath, 'utf-8')
+      const content = readSubtitleFile(subPath)
       const cues = parseSrt(content)
       return analyzeRecommendation(
         probeRes.details,
@@ -916,7 +916,7 @@ app.whenReady().then(() => {
     let effectiveSubPath = params.sub
     if (params.skipIntroRecap && params.sub.toLowerCase().endsWith('.srt')) {
       try {
-        const rawSub = fs.readFileSync(params.sub, 'utf-8')
+        const rawSub = readSubtitleFile(params.sub)
         const detectedRecap = detectLeadingRecap(parseSrt(rawSub))
         if (detectedRecap) {
           const candidateTrimmed = join(app.getPath('temp'), `subsync_norecap_${Date.now()}.srt`)

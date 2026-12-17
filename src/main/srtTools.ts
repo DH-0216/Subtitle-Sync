@@ -13,6 +13,31 @@ export interface SrtCue {
   text: string
 }
 
+/**
+ * Reads a subtitle file from disk, transparently decoding UTF-8 (with or without BOM),
+ * UTF-16 LE (FF FE), and UTF-16 BE (FE FF) into a clean UTF-8 JS string.
+ */
+export function readSubtitleFile(filePath: string): string {
+  const buf = fs.readFileSync(filePath)
+  if (buf.length >= 2) {
+    if (buf[0] === 0xff && buf[1] === 0xfe) {
+      return buf.subarray(2).toString('utf16le').replace(/^\uFEFF/, '')
+    }
+    if (buf[0] === 0xfe && buf[1] === 0xff) {
+      const swapped = Buffer.from(buf.subarray(2))
+      swapped.swap16()
+      return swapped.toString('utf16le').replace(/^\uFEFF/, '')
+    }
+    if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+      return buf.subarray(3).toString('utf8').replace(/^\uFEFF/, '')
+    }
+  }
+  if (buf.length >= 4 && buf[0] !== 0 && buf[1] === 0 && buf[2] !== 0 && buf[3] === 0) {
+    return buf.toString('utf16le').replace(/^\uFEFF/, '')
+  }
+  return buf.toString('utf8').replace(/^\uFEFF/, '')
+}
+
 export function parseSrtTimestamp(ts: string): number | null {
   const match = ts.trim().match(/(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})/)
   if (!match) return null
@@ -249,7 +274,7 @@ export function sanitizeOutputSrt(filePath: string): boolean {
     return false
   }
   try {
-    const content = fs.readFileSync(filePath, 'utf-8')
+    const content = readSubtitleFile(filePath)
     const rawCues = parseSrt(content)
     if (!rawCues || rawCues.length === 0) return false
 
@@ -728,7 +753,7 @@ export function detectLeadingRecap(cues: SrtCue[]): LeadingRecapInfo | null {
  */
 export function createRecapTrimmedSrt(srcPath: string, outPath: string, skipCueCount: number): boolean {
   try {
-    const content = fs.readFileSync(srcPath, 'utf-8')
+    const content = readSubtitleFile(srcPath)
     const cues = parseSrt(content)
     if (!cues || cues.length <= skipCueCount) return false
     const trimmed = cues.slice(skipCueCount).map((c, idx) => ({

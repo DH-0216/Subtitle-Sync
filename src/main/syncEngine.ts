@@ -7,7 +7,7 @@ import * as fs from 'fs'
 import * as os from 'os'
 import { join, dirname } from 'path'
 import { getFfsubsyncPath, getFfmpegPath, killProcessTree, probeVideoFile } from './media'
-import { sanitizeOutputSrt, parseSrt, writeSrt, tagSrtCuesForSplit, repairSplitOutputWithTags } from './srtTools'
+import { sanitizeOutputSrt, parseSrt, writeSrt, tagSrtCuesForSplit, repairSplitOutputWithTags, readSubtitleFile } from './srtTools'
 import type { SyncMode } from '@shared/syncModes'
 
 export interface SyncOptions {
@@ -440,7 +440,7 @@ export class SyncEngine {
 
       if (isRefSub && options.referenceSubPath && fs.existsSync(options.referenceSubPath)) {
         try {
-          const refCues = parseSrt(fs.readFileSync(options.referenceSubPath, 'utf-8'))
+          const refCues = parseSrt(readSubtitleFile(options.referenceSubPath))
           if (refCues.length > 0) {
             refDurationSec = refCues[refCues.length - 1].endMs / 1000
           }
@@ -508,7 +508,7 @@ export class SyncEngine {
       let origCues = [] as ReturnType<typeof parseSrt>
       try {
         if (fs.existsSync(options.sub)) {
-          origCues = parseSrt(fs.readFileSync(options.sub, 'utf-8'))
+          origCues = parseSrt(readSubtitleFile(options.sub))
         }
       } catch {}
 
@@ -609,7 +609,7 @@ export class SyncEngine {
       }
       fs.copyFileSync(bestP1File, pass1Out)
 
-      const pass1Cues = parseSrt(fs.readFileSync(pass1Out, 'utf-8'))
+      const pass1Cues = parseSrt(readSubtitleFile(pass1Out))
       if (pass1Cues.length === 0) {
         this.onLog('[ERROR] Split Sync Pass 1 produced no valid subtitle cues.')
         return { success: false, score: null }
@@ -738,7 +738,7 @@ export class SyncEngine {
       }
 
       if (pass2Res.code === 0 && fs.existsSync(activePass2Out) && fs.statSync(activePass2Out).size > 0) {
-        const pass2RawCues = parseSrt(fs.readFileSync(activePass2Out, 'utf-8'))
+        const pass2RawCues = parseSrt(readSubtitleFile(activePass2Out))
         if (pass2RawCues.length > 0) {
           const { cues: repairedCues, fixedCount } = repairSplitOutputWithTags(pass2AnchorCues, pass2RawCues)
           if (fixedCount > 0) {
