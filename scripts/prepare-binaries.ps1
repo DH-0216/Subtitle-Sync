@@ -28,14 +28,33 @@ if (Test-Path $ffmpegPath) {
         Write-Host "[OK] Found ffmpeg in system PATH: $($systemFfmpeg.Source)" -ForegroundColor Green
         Copy-Item -Path $systemFfmpeg.Source -Destination $ffmpegPath -Force
     } else {
-        Write-Host "[...] Downloading official FFmpeg build from gyan.dev..." -ForegroundColor Yellow
+        Write-Host "[...] Downloading official FFmpeg build..." -ForegroundColor Yellow
         $zipPath = Join-Path $binDir "ffmpeg_temp.zip"
         $extractDir = Join-Path $binDir "ffmpeg_temp_extract"
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        $url = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
-        
+        $urls = @(
+            "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
+            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
+        )
+
         try {
-            Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing
+            $downloaded = $false
+            foreach ($u in $urls) {
+                try {
+                    Write-Host "Connecting to: $u"
+                    Invoke-WebRequest -Uri $u -OutFile $zipPath -TimeoutSec 120 -UseBasicParsing
+                    if ((Test-Path $zipPath) -and ((Get-Item $zipPath).Length -gt 10000000)) {
+                        $downloaded = $true
+                        break
+                    }
+                } catch {
+                    Write-Host "[!] Download failed from $u : $($_.Exception.Message)" -ForegroundColor Yellow
+                    continue
+                }
+            }
+            if (-not $downloaded) {
+                throw "Unable to download FFmpeg from any source."
+            }
             Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
             $foundFfmpeg = Get-ChildItem -Path $extractDir -Filter "ffmpeg.exe" -Recurse | Select-Object -First 1
             if ($foundFfmpeg) {
