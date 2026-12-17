@@ -375,24 +375,19 @@ export function repairSplitOutputWithTags(
     }
   }
 
-  // Exclude false small outlier runs that jumped > 25s away from the nearest major Act
+  // Exclude false outlier runs that jumped away from the nearest major Act
   // (e.g. unmatched intro recaps jumping forward into the episode, or outro credits jumping backwards).
-  // Excluding them before LNDS prevents them from sitting in an empty gap and crushing neighboring cues.
+  // Any run (< 60 cues) that collides chronologically with a larger major Act in p2 timestamps
+  // is guaranteed to be an out-of-order jump rather than a real scene cut.
   const excluded = new Set<number>()
   if (majorRuns.length > 0) {
     for (let r = 0; r < runs.length; r++) {
       const run = runs[r]
-      if (run.count >= 35) continue
-
-      const isFirst = r === 0
-      const isLast = r === runs.length - 1
-      const isBoundary = isFirst || isLast
-      if (!isBoundary && run.count >= 15) continue
-      if (isBoundary && run.count >= 25) continue
 
       let nearestMajor = majorRuns[0]
       let minDist = Infinity
       for (const m of majorRuns) {
+        if (m === run) continue
         const dist =
           run.endIdx < m.startIdx
             ? m.startIdx - run.endIdx
@@ -405,11 +400,31 @@ export function repairSplitOutputWithTags(
         }
       }
 
+      if (run.count >= nearestMajor.count) continue
+
+      const collidesWithMajor =
+        (run.endIdx < nearestMajor.startIdx &&
+          entries[run.endIdx].p2.startMs > entries[nearestMajor.startIdx].p2.startMs) ||
+        (run.startIdx > nearestMajor.endIdx &&
+          entries[run.startIdx].p2.startMs < entries[nearestMajor.endIdx].p2.startMs)
+
+      const isFirst = r === 0
+      const isLast = r === runs.length - 1
+      const isBoundary = isFirst || isLast
+      if (!collidesWithMajor) {
+        if (run.count >= 35) continue
+        if (!isBoundary && run.count >= 15) continue
+        if (isBoundary && run.count >= 25) continue
+      } else if (run.count >= 60) {
+        continue
+      }
+
       const offDiff = run.offset - nearestMajor.offset
       const jumpThreshold = run.count < 15 ? 12_000 : 25_000
       if (Math.abs(offDiff) <= jumpThreshold) continue
 
       const shouldExclude =
+        collidesWithMajor ||
         run.count < 15 ||
         (isFirst && offDiff > jumpThreshold) ||
         (isLast && offDiff < -jumpThreshold) ||
