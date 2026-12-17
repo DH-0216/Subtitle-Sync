@@ -1,5 +1,5 @@
 import React from 'react'
-import { RefreshCw, Sparkles, Volume2, FileText, FolderOpen, X } from 'lucide-react'
+import { RefreshCw, Sparkles, Volume2, FileText, FolderOpen, X, Info, AlertCircle } from 'lucide-react'
 import { StepCard } from './common/StepCard'
 import { Step3ActionFooter } from './common/Step3ActionFooter'
 import { SubtitleTrack } from './Step1Video'
@@ -96,14 +96,18 @@ export const Step3Sync: React.FC<Step3SyncProps> = ({
       {/* Analysis & Mode Recommendation Banner */}
       {recommendation && unlocked && (
         <div
-          className={`mb-4 p-4 rounded-xl border transition-all duration-300 shadow-xs flex flex-col gap-2.5 ${
+          className={`mb-4 p-4 rounded-xl border bg-app-card-inner border-app-card-inner-border transition-all duration-300 shadow-xs flex flex-col gap-2.5 ${
             userSelectedMode && syncMode !== recommendation.mode
-              ? 'bg-amber-50/90 border-amber-300/80 text-amber-950 dark:bg-amber-950/30 dark:border-amber-500/30 dark:text-amber-200'
-              : 'bg-emerald-50/90 border-emerald-300/80 text-emerald-950 dark:bg-emerald-950/30 dark:border-emerald-500/30 dark:text-emerald-200'
+              ? 'text-amber-600 dark:text-amber-400'
+              : 'text-emerald-600 dark:text-emerald-400'
           }`}
         >
-          <div className="text-xs font-normal text-app-text flex items-start gap-2 leading-relaxed">
-            <span className="w-5 shrink-0 text-center text-sm leading-none">💡</span>
+          <div className="text-xs font-normal flex items-start gap-2 leading-relaxed">
+            {userSelectedMode && syncMode !== recommendation.mode ? (
+              <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
+            ) : (
+              <Info className="w-4 h-4 mt-0.5 shrink-0" />
+            )}
             <div>
               {!userSelectedMode ? (
                 <span>
@@ -124,6 +128,16 @@ export const Step3Sync: React.FC<Step3SyncProps> = ({
                   . If it does not fix the subtitle, try {renderAlternativeModes(syncMode)} or verify the audio track.
                 </span>
               )}
+            </div>
+          </div>
+
+          <div className="text-xs font-normal text-app-text-muted flex items-start gap-2 leading-relaxed">
+            <Info className="w-4 h-4 mt-0.5 shrink-0 text-app-text-muted" />
+            <div>
+              <strong className="font-bold keep-bold text-app-text">Sync Reference:</strong>{' '}
+              <strong className="font-bold keep-bold text-app-text">Video Audio Track</strong> syncs to spoken audio,{' '}
+              <strong className="font-bold keep-bold text-app-text">Embedded Subtitle</strong> uses a built-in video subtitle (select this for higher accuracy if its timing is already correct), and{' '}
+              <strong className="font-bold keep-bold text-app-text">Reference .srt</strong> uses another synced .srt file.
             </div>
           </div>
         </div>
