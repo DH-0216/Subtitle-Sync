@@ -7,7 +7,19 @@ import * as fs from 'fs'
 import * as os from 'os'
 import { join, dirname } from 'path'
 import { getFfsubsyncPath, getFfmpegPath, killProcessTree, probeVideoFile } from './media'
-import { sanitizeOutputSrt, parseSrt, writeSrt, tagSrtCuesForSplit, repairSplitOutputWithTags, readSubtitleFile } from './srtTools'
+import {
+  sanitizeOutputSrt,
+  parseSrt,
+  writeSrt,
+  tagSrtCuesForSplit,
+  repairSplitOutputWithTags,
+  readSubtitleFile,
+  splitEdgeBanners,
+  reattachEdgeBanners,
+  isRecapKeywordText,
+  isStyledRecapCue,
+  SrtCue
+} from './srtTools'
 import type { SyncMode } from '@shared/syncModes'
 
 export interface SyncOptions {
@@ -433,6 +445,7 @@ export class SyncEngine {
 
     try {
       let refDurationSec: number | null = null
+      let parsedRefCues: SrtCue[] = []
       let audioRefInput = referenceInput
       let audioRefIsWav = false
       let pass2RefInput = referenceInput
@@ -440,9 +453,9 @@ export class SyncEngine {
 
       if (isRefSub && options.referenceSubPath && fs.existsSync(options.referenceSubPath)) {
         try {
-          const refCues = parseSrt(readSubtitleFile(options.referenceSubPath))
-          if (refCues.length > 0) {
-            refDurationSec = refCues[refCues.length - 1].endMs / 1000
+          parsedRefCues = parseSrt(readSubtitleFile(options.referenceSubPath))
+          if (parsedRefCues.length > 0) {
+            refDurationSec = parsedRefCues[parsedRefCues.length - 1].endMs / 1000
           }
         } catch {}
       } else if (!isRefSub && options.video) {
@@ -485,13 +498,35 @@ export class SyncEngine {
         return extra
       }
 
+      // Isolate leading/trailing non-dialogue credit/title banners so long banners (e.g. 30s-200s)
+      // do not skew Pass 1 framerate/offset or Pass 2 scene cuts.
+      let rawInputCues: SrtCue[] = []
+      try {
+        if (fs.existsSync(options.sub)) {
+          rawInputCues = parseSrt(readSubtitleFile(options.sub))
+        }
+      } catch {}
+
+      const { leadingBanners, dialogueCues, trailingBanners } = splitEdgeBanners(rawInputCues)
+      const hasIsolatedBanners = leadingBanners.length > 0 || trailingBanners.length > 0
+      const origCues = hasIsolatedBanners ? dialogueCues : rawInputCues
+      let splitSubInput = options.sub
+      if (hasIsolatedBanners) {
+        const dialogueInPath = join(tempDir, 'dialogue_in.srt')
+        fs.writeFileSync(dialogueInPath, writeSrt(origCues), 'utf-8')
+        splitSubInput = dialogueInPath
+        this.onLog(
+          `[SPLIT] Isolated ${leadingBanners.length + trailingBanners.length} non-dialogue banner cue(s) during alignment.`
+        )
+      }
+
       // Pass 1A: Base global anchor (WebRTC VAD for audio, or direct .srt)
       this.onStatus('Split Sync Pass 1/2: Finding global anchor...')
       this.onLog('--- Split Sync Pass 1/2: Global Anchor ---')
       const baseOut = join(tempDir, 'p1_base.srt')
       const baseRes = await this.runSinglePass(
         audioRefInput,
-        options.sub,
+        splitSubInput,
         baseOut,
         buildBaseExtra(true, audioRefIsWav),
         (passPct) => {
@@ -504,13 +539,6 @@ export class SyncEngine {
       if (this.cancelled) {
         return { success: false, score: null }
       }
-
-      let origCues = [] as ReturnType<typeof parseSrt>
-      try {
-        if (fs.existsSync(options.sub)) {
-          origCues = parseSrt(readSubtitleFile(options.sub))
-        }
-      } catch {}
 
       let bestScore = -Infinity
       let bestOffsetSec: number | null = null
@@ -535,7 +563,7 @@ export class SyncEngine {
       const gssExtra = buildBaseExtra(gssRef === options.video, false)
       gssExtra.push('--gss')
       this.onLog('--- Split Sync Pass 1B: Speed drift check (--gss) ---')
-      const gssRes = await this.runSinglePass(gssRef, options.sub, gssOut, gssExtra, (passPct) => {
+      const gssRes = await this.runSinglePass(gssRef, splitSubInput, gssOut, gssExtra, (passPct) => {
         const basePct = isRefSub ? 32 : 28
         const span = isRefSub ? 16 : 10
         const scaled = Math.min(basePct + span, Math.round(basePct + (passPct / 100) * span))
@@ -567,7 +595,7 @@ export class SyncEngine {
         this.onLog('--- Split Sync Pass 1C: Auditok speech detector check ---')
         const auditokRes = await this.runSinglePass(
           audioRefInput,
-          options.sub,
+          splitSubInput,
           auditokOut,
           auditokExtra,
           (passPct) => {
@@ -649,18 +677,19 @@ export class SyncEngine {
         }
       }
 
-      // Compute dynamic Pass 2 search window from reference vs. Pass-2-input subtitle runtime difference
-      let dynamicMaxOffsetSec = 300
+      // Compute dynamic Pass 2 search window from reference vs. dialogue runtime difference
+      // (keeps search tight enough to prevent false -240s collisions while expanding for large cuts or ceiling hits)
+      let dynamicMaxOffsetSec = 160
       try {
         const sourceDurationSec = pass2AnchorCues[pass2AnchorCues.length - 1].endMs / 1000
         if (refDurationSec !== null && refDurationSec > 0) {
           const diffSec = Math.abs(refDurationSec - sourceDurationSec)
-          dynamicMaxOffsetSec = Math.min(900, Math.max(300, Math.ceil(diffSec + 150)))
+          dynamicMaxOffsetSec = Math.min(900, Math.max(160, Math.ceil(diffSec + 60)))
         }
         if (usingOrigCuesForPass2 && bestOffsetSec !== null) {
           dynamicMaxOffsetSec = Math.min(
             900,
-            Math.max(dynamicMaxOffsetSec, Math.ceil(Math.abs(bestOffsetSec) + 240))
+            Math.max(dynamicMaxOffsetSec, Math.ceil(Math.abs(bestOffsetSec) + 120))
           )
         }
       } catch {}
@@ -746,7 +775,21 @@ export class SyncEngine {
               `[SPLIT-REPAIR] Preserved chronological order for ${fixedCount} unmatched/jumped cue(s).`
             )
           }
-          fs.writeFileSync(options.out, writeSrt(repairedCues), 'utf-8')
+
+          let finalDialogue = repairedCues
+          if (isRefSub && parsedRefCues.length > 0 && !this.cancelled) {
+            finalDialogue = await this.recoverSwappedOpeningScene(
+              pass2AnchorCues,
+              repairedCues,
+              parsedRefCues,
+              tempDir
+            )
+          }
+
+          const finalOutCues = hasIsolatedBanners
+            ? reattachEdgeBanners(finalDialogue, origCues, leadingBanners, trailingBanners)
+            : finalDialogue
+          fs.writeFileSync(options.out, writeSrt(finalOutCues), 'utf-8')
           sanitizeOutputSrt(options.out)
           this.onProgress(100, 'Split sync complete!')
           return { success: true, score: pass2Res.score ?? bestScore }
@@ -755,7 +798,12 @@ export class SyncEngine {
 
       // Safe fallback to Pass 1 if Pass 2 failed or returned empty
       this.onLog('[SPLIT] Pass 2 produced no cuts — using Pass 1 global alignment.')
-      fs.copyFileSync(pass1Out, options.out)
+      if (hasIsolatedBanners) {
+        const finalOutCues = reattachEdgeBanners(pass1Cues, origCues, leadingBanners, trailingBanners)
+        fs.writeFileSync(options.out, writeSrt(finalOutCues), 'utf-8')
+      } else {
+        fs.copyFileSync(pass1Out, options.out)
+      }
       sanitizeOutputSrt(options.out)
       this.onProgress(100, 'Split sync complete!')
       return { success: true, score: bestScore > -Infinity ? bestScore : null }
@@ -769,5 +817,137 @@ export class SyncEngine {
         } catch (e) {}
       }
     }
+  }
+
+  /**
+   * Recovers a short non-recap opening scene (5-20 cues) that was displaced when the
+   * immediately following scene moved earlier in an alternate/Extended cut (scene swap).
+   */
+  private async recoverSwappedOpeningScene(
+    anchorCues: SrtCue[],
+    repairedCues: SrtCue[],
+    refCues: SrtCue[],
+    tempDir: string
+  ): Promise<SrtCue[]> {
+    if (anchorCues.length !== repairedCues.length || anchorCues.length < 30 || refCues.length < 15) {
+      return repairedCues
+    }
+
+    // Find the first >=12s scene gap within the first 25 cues
+    let sceneEndIdx = -1
+    for (let i = 0; i < Math.min(24, anchorCues.length - 20); i++) {
+      if (anchorCues[i + 1].startMs - anchorCues[i].endMs >= 12_000) {
+        sceneEndIdx = i
+        break
+      }
+    }
+    if (sceneEndIdx < 4 || sceneEndIdx > 19) return repairedCues
+
+    const sceneCount = sceneEndIdx + 1
+    const sceneSlice = anchorCues.slice(0, sceneCount)
+    const joinedText = sceneSlice.map((c) => c.text).join(' ')
+    if (isRecapKeywordText(joinedText)) return repairedCues
+    const styledRatio = sceneSlice.filter((c) => isStyledRecapCue(c.text)).length / sceneCount
+    if (styledRatio >= 0.7) return repairedCues
+
+    // Check if the following scene (>= 20 cues) shifted backwards by >= 30s over this opening scene
+    const nextStartIdx = sceneCount
+    const nextShiftMs = repairedCues[nextStartIdx].startMs - anchorCues[nextStartIdx].startMs
+    if (nextShiftMs > -30_000) return repairedCues
+
+    let nextEndIdx = nextStartIdx
+    while (nextEndIdx + 1 < repairedCues.length) {
+      const curShift = repairedCues[nextEndIdx + 1].startMs - anchorCues[nextEndIdx + 1].startMs
+      if (curShift > -20_000 && nextEndIdx - nextStartIdx + 1 >= 20) break
+      if (repairedCues[nextEndIdx + 1].startMs - repairedCues[nextEndIdx].endMs >= 45_000 && nextEndIdx - nextStartIdx + 1 >= 20) {
+        break
+      }
+      nextEndIdx++
+    }
+    if (nextEndIdx - nextStartIdx + 1 < 20 || nextEndIdx + 1 >= repairedCues.length) {
+      return repairedCues
+    }
+
+    // Also verify the opening scene was actually displaced (shifted backwards with N rather than keeping its >=12s gap)
+    const repairedGap = repairedCues[nextStartIdx].startMs - repairedCues[sceneEndIdx].endMs
+    if (repairedGap >= 10_000 && repairedCues[0].startMs >= anchorCues[0].startMs - 15_000) {
+      return repairedCues
+    }
+
+    const windowStartMs = repairedCues[nextEndIdx].endMs + 2_000
+    const windowEndMs = repairedCues[nextEndIdx + 1].startMs - 2_000
+    if (windowEndMs - windowStartMs < 15_000) return repairedCues
+
+    const gapRefCues = refCues.filter((c) => c.startMs >= windowStartMs && c.endMs <= windowEndMs)
+    if (gapRefCues.length < 5) return repairedCues
+
+    // Split unoccupied reference cues in the gap into scene clusters separated by >=12s
+    const clusters: SrtCue[][] = [[gapRefCues[0]]]
+    for (let i = 1; i < gapRefCues.length; i++) {
+      if (gapRefCues[i].startMs - gapRefCues[i - 1].endMs >= 12_000) {
+        clusters.push([gapRefCues[i]])
+      } else {
+        clusters[clusters.length - 1].push(gapRefCues[i])
+      }
+    }
+
+    const sceneSpanMs = Math.max(1000, sceneSlice[sceneSlice.length - 1].endMs - sceneSlice[0].startMs)
+    let bestCluster: SrtCue[] | null = null
+    let bestScore = Infinity
+
+    for (const cluster of clusters) {
+      if (cluster.length < 5) continue
+      const countRatio = cluster.length / sceneCount
+      const clusterSpanMs = Math.max(1000, cluster[cluster.length - 1].endMs - cluster[0].startMs)
+      const spanRatio = clusterSpanMs / sceneSpanMs
+      if (countRatio < 0.6 || countRatio > 1.6 || spanRatio < 0.6 || spanRatio > 1.6) continue
+
+      const isIsolated = cluster[0].startMs - repairedCues[nextEndIdx].endMs >= 12_000
+      const err = Math.abs(countRatio - 1) + Math.abs(spanRatio - 1) - (isIsolated ? 0.3 : 0)
+      if (err < bestScore) {
+        bestScore = err
+        bestCluster = cluster
+      }
+    }
+
+    if (!bestCluster) return repairedCues
+
+    const swapSubPath = join(tempDir, 'swap_scene_in.srt')
+    const swapRefPath = join(tempDir, 'swap_scene_ref.srt')
+    const swapOutPath = join(tempDir, 'swap_scene_out.srt')
+    fs.writeFileSync(swapSubPath, writeSrt(sceneSlice), 'utf-8')
+    fs.writeFileSync(swapRefPath, writeSrt(bestCluster), 'utf-8')
+
+    const res = await this.runSinglePass(swapRefPath, swapSubPath, swapOutPath, [
+      '--max-offset-seconds',
+      '300',
+      '--no-fix-framerate'
+    ])
+    if (this.cancelled || res.code !== 0 || !fs.existsSync(swapOutPath)) {
+      return repairedCues
+    }
+
+    const alignedScene = parseSrt(readSubtitleFile(swapOutPath))
+    if (alignedScene.length !== sceneCount) return repairedCues
+
+    const clusterStart = bestCluster[0].startMs
+    const clusterEnd = bestCluster[bestCluster.length - 1].endMs
+    if (
+      alignedScene[0].startMs < repairedCues[nextEndIdx].endMs + 200 ||
+      alignedScene[alignedScene.length - 1].endMs > repairedCues[nextEndIdx + 1].startMs - 200 ||
+      alignedScene[0].startMs < clusterStart - 6_000 ||
+      alignedScene[alignedScene.length - 1].endMs > clusterEnd + 6_000
+    ) {
+      return repairedCues
+    }
+
+    this.onLog(
+      `[SPLIT-SWAP] Recovered swapped opening scene (${sceneCount} cues -> ${alignedScene[0].startMs >= 0 ? new Date(alignedScene[0].startMs).toISOString().slice(11, 19) : '00:00:00'}).`
+    )
+    const updated = [...repairedCues]
+    for (let i = 0; i < sceneCount; i++) {
+      updated[i] = { ...alignedScene[i], index: i + 1 }
+    }
+    return updated
   }
 }

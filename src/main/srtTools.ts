@@ -366,6 +366,49 @@ export function repairSplitOutputWithTags(
     }
   }
 
+  // 1b. Snap scene-boundary bleeds: when a >15s offset jump splits inside tight (<5s) dialogue
+  // within <=5 cues of a true >=12s scene gap, exclude those bled edge cues so Step 3 snaps them
+  // back to their own side of the scene gap.
+  const excluded = new Set<number>()
+  for (let r = 0; r < runs.length - 1; r++) {
+    const left = runs[r]
+    const right = runs[r + 1]
+    if (left.count < 8 || right.count < 8) continue
+    if (Math.abs(right.offset - left.offset) <= 15_000) continue
+
+    const splitGapMs = entries[right.startIdx].p1.startMs - entries[left.endIdx].p1.endMs
+    if (splitGapMs >= 5_000) continue
+
+    let snapped = false
+    for (let k = 1; k <= 5 && left.count - k >= 5; k++) {
+      const boundaryIdx = left.endIdx - k
+      const candidateGap = entries[boundaryIdx + 1].p1.startMs - entries[boundaryIdx].p1.endMs
+      if (candidateGap >= 12_000 && candidateGap >= splitGapMs * 3) {
+        for (let idx = boundaryIdx + 1; idx <= left.endIdx; idx++) {
+          excluded.add(idx)
+        }
+        left.endIdx = boundaryIdx
+        left.count -= k
+        snapped = true
+        break
+      }
+    }
+    if (snapped) continue
+
+    for (let k = 1; k <= 5 && right.count - k >= 5; k++) {
+      const boundaryIdx = right.startIdx + k
+      const candidateGap = entries[boundaryIdx].p1.startMs - entries[boundaryIdx - 1].p1.endMs
+      if (candidateGap >= 12_000 && candidateGap >= splitGapMs * 3) {
+        for (let idx = right.startIdx; idx < boundaryIdx; idx++) {
+          excluded.add(idx)
+        }
+        right.startIdx = boundaryIdx
+        right.count -= k
+        break
+      }
+    }
+  }
+
   // Identify major Acts (>= 35 cues; fallback to the single largest run if >= 15 cues)
   let majorRuns = runs.filter((r) => r.count >= 35)
   if (majorRuns.length === 0 && runs.length > 0) {
@@ -375,15 +418,14 @@ export function repairSplitOutputWithTags(
     }
   }
 
-  // Exclude false outlier runs that jumped away from the nearest major Act
-  // (e.g. unmatched intro recaps jumping forward into the episode, or outro credits jumping backwards).
-  // Any run (< 60 cues) that collides chronologically with a larger major Act in p2 timestamps
-  // is guaranteed to be an out-of-order jump rather than a real scene cut.
-  const excluded = new Set<number>()
-  if (majorRuns.length > 0) {
-    for (let r = 0; r < runs.length; r++) {
-      const run = runs[r]
+  // 1c. Exclude false outlier runs that jumped away from the nearest major Act or collided with a larger run
+  // (e.g. unmatched intro recaps jumping forward into the episode, outro credits jumping backwards,
+  // or small segments jumping into an earlier/later scene).
+  const runsBySize = runs.map((run, idx) => ({ run, idx })).sort((a, b) => b.run.count - a.run.count || a.idx - b.idx)
+  const excludedRuns = new Set<number>()
 
+  if (majorRuns.length > 0) {
+    for (const { run, idx: r } of runsBySize) {
       let nearestMajor = majorRuns[0]
       let minDist = Infinity
       for (const m of majorRuns) {
@@ -408,10 +450,27 @@ export function repairSplitOutputWithTags(
         (run.startIdx > nearestMajor.endIdx &&
           entries[run.startIdx].p2.startMs < entries[nearestMajor.endIdx].p2.startMs)
 
+      // Also detect collisions against any larger non-excluded run (>= 15 cues) when run < 35 cues
+      let collidingLarger: OffsetRun | null = null
+      if (run.count < 35) {
+        for (let o = 0; o < runs.length; o++) {
+          if (o === r || excludedRuns.has(o)) continue
+          const other = runs[o]
+          if (other.count < 15 || other.count <= run.count) continue
+          const collides =
+            (run.endIdx < other.startIdx && entries[run.endIdx].p2.startMs > entries[other.startIdx].p2.startMs) ||
+            (run.startIdx > other.endIdx && entries[run.startIdx].p2.startMs < entries[other.endIdx].p2.startMs)
+          if (collides && Math.abs(run.offset - other.offset) > 12_000) {
+            collidingLarger = other
+            break
+          }
+        }
+      }
+
       const isFirst = r === 0
       const isLast = r === runs.length - 1
       const isBoundary = isFirst || isLast
-      if (!collidesWithMajor) {
+      if (!collidesWithMajor && !collidingLarger) {
         if (run.count >= 35) continue
         if (!isBoundary && run.count >= 15) continue
         if (isBoundary && run.count >= 25) continue
@@ -419,18 +478,21 @@ export function repairSplitOutputWithTags(
         continue
       }
 
-      const offDiff = run.offset - nearestMajor.offset
+      const refRun = collidingLarger || nearestMajor
+      const offDiff = run.offset - refRun.offset
       const jumpThreshold = run.count < 15 ? 12_000 : 25_000
-      if (Math.abs(offDiff) <= jumpThreshold) continue
+      if (!collidingLarger && Math.abs(offDiff) <= jumpThreshold) continue
 
       const shouldExclude =
         collidesWithMajor ||
+        Boolean(collidingLarger) ||
         run.count < 15 ||
         (isFirst && offDiff > jumpThreshold) ||
         (isLast && offDiff < -jumpThreshold) ||
         minDist > 5
 
       if (shouldExclude) {
+        excludedRuns.add(r)
         for (let i = run.startIdx; i <= run.endIdx; i++) {
           excluded.add(i)
         }
@@ -491,7 +553,31 @@ export function repairSplitOutputWithTags(
     keep.add(cur)
   }
 
-  // 3. Repair non-kept (and Pass-2-dropped) cues using the closer kept neighbor's offset
+  // 2b. Evict fragmented remnant cues from runs mostly rejected by LNDS (e.g. tail 2-3 cues of a collided jump)
+  for (let r = 0; r < runs.length; r++) {
+    if (excludedRuns.has(r)) continue
+    const run = runs[r]
+    if (run.count >= 35) continue
+    let keptInRun = 0
+    for (let i = run.startIdx; i <= run.endIdx; i++) {
+      if (keep.has(i)) keptInRun++
+    }
+    if (keptInRun > 0 && keptInRun < run.count && keptInRun < Math.max(4, Math.ceil(run.count * 0.45))) {
+      let prevK = run.startIdx - 1
+      while (prevK >= 0 && !keep.has(prevK)) prevK--
+      let nextK = run.endIdx + 1
+      while (nextK < n && !keep.has(nextK)) nextK++
+      const prevDiff = prevK >= 0 ? Math.abs(run.offset - (entries[prevK].p2.startMs - entries[prevK].p1.startMs)) : Infinity
+      const nextDiff = nextK < n ? Math.abs(run.offset - (entries[nextK].p2.startMs - entries[nextK].p1.startMs)) : Infinity
+      if (Math.min(prevDiff, nextDiff) > 12_000) {
+        for (let i = run.startIdx; i <= run.endIdx; i++) {
+          keep.delete(i)
+        }
+      }
+    }
+  }
+
+  // 3. Repair non-kept (and Pass-2-dropped) cues using the scene-aware closer kept neighbor's offset
   const out: (SrtCue | null)[] = entries.map((e, idx) =>
     e.missing ? null : { ...e.p2, index: idx + 1 }
   )
@@ -511,9 +597,18 @@ export function repairSplitOutputWithTags(
 
     let anchorOffset = 0
     if (prevIdx >= 0 && nextIdx < n) {
-      const distP = Math.abs(entries[i].p1.startMs - entries[prevIdx].p1.startMs)
-      const distN = Math.abs(entries[nextIdx].p1.startMs - entries[i].p1.startMs)
-      const chosen = distP <= distN ? prevIdx : nextIdx
+      const gapToPrev = entries[i].p1.startMs - entries[prevIdx].p1.endMs
+      const gapToNext = entries[nextIdx].p1.startMs - entries[i].p1.endMs
+      let chosen: number
+      if (gapToPrev >= 12_000 && gapToNext < 5_000) {
+        chosen = nextIdx
+      } else if (gapToNext >= 12_000 && gapToPrev < 5_000) {
+        chosen = prevIdx
+      } else {
+        const distP = Math.abs(entries[i].p1.startMs - entries[prevIdx].p1.startMs)
+        const distN = Math.abs(entries[nextIdx].p1.startMs - entries[i].p1.startMs)
+        chosen = distP <= distN ? prevIdx : nextIdx
+      }
       anchorOffset = entries[chosen].p2.startMs - entries[chosen].p1.startMs
     } else if (prevIdx >= 0) {
       anchorOffset = entries[prevIdx].p2.startMs - entries[prevIdx].p1.startMs
@@ -695,7 +790,12 @@ const CREDIT_KEYWORDS = [
   'cineru'
 ]
 
-function isStyledRecapCue(text: string): boolean {
+export function isRecapKeywordText(text: string): boolean {
+  const lower = text.toLowerCase()
+  return RECAP_KEYWORDS.some((kw) => lower.includes(kw))
+}
+
+export function isStyledRecapCue(text: string): boolean {
   const lower = text.toLowerCase()
   return lower.includes('<i>') || lower.includes('<font')
 }
@@ -703,6 +803,122 @@ function isStyledRecapCue(text: string): boolean {
 function isCreditCue(text: string): boolean {
   const lower = text.toLowerCase()
   return CREDIT_KEYWORDS.some((kw) => lower.includes(kw))
+}
+
+const BANNER_EXTRA_KEYWORDS = [
+  'උපසිරැසි ගැන්වීම',
+  'පරිවර්ථන අයිතිය',
+  'උපසිරැස සඳහා',
+  'subtitles by',
+  'synced by',
+  'translated by',
+  'ripped by'
+]
+
+function isNonDialogueBannerCue(cue: SrtCue, index: number, totalCount: number): boolean {
+  const lower = cue.text.toLowerCase()
+  if (isCreditCue(lower) || BANNER_EXTRA_KEYWORDS.some((kw) => lower.includes(kw))) {
+    return true
+  }
+  const isEdge = index < 5 || index >= totalCount - 5
+  if (!isEdge) return false
+
+  const plain = cue.text.replace(/<\/?[^>]+>/g, '').trim()
+  if (
+    /\[\s*season\s*\d+[^[\]]*episode\s*\d+\s*\]/i.test(plain) ||
+    /^[^\n]{0,40}\bS\d{1,2}E\d{1,2}\b[^\n]{0,20}$/i.test(plain)
+  ) {
+    return true
+  }
+
+  const durMs = cue.endMs - cue.startMs
+  if (durMs >= 15_000 && (lower.includes('<font') || lower.includes('<b>'))) {
+    return true
+  }
+
+  return false
+}
+
+/**
+ * Separates contiguous leading/trailing non-dialogue credit and title banners
+ * so long banners (e.g. 30s-200s site credits) do not distort ffsubsync timing or duration checks.
+ */
+export function splitEdgeBanners(cues: SrtCue[]): {
+  leadingBanners: SrtCue[]
+  dialogueCues: SrtCue[]
+  trailingBanners: SrtCue[]
+} {
+  if (!cues || cues.length < 20) {
+    return { leadingBanners: [], dialogueCues: cues || [], trailingBanners: [] }
+  }
+
+  let start = 0
+  while (start < Math.min(5, cues.length) && isNonDialogueBannerCue(cues[start], start, cues.length)) {
+    start++
+  }
+
+  let end = cues.length
+  while (
+    end > Math.max(start, cues.length - 5) &&
+    isNonDialogueBannerCue(cues[end - 1], end - 1, cues.length)
+  ) {
+    end--
+  }
+
+  if (end - start < 15) {
+    return { leadingBanners: [], dialogueCues: cues, trailingBanners: [] }
+  }
+
+  return {
+    leadingBanners: cues.slice(0, start),
+    dialogueCues: cues.slice(start, end).map((c, idx) => ({ ...c, index: idx + 1 })),
+    trailingBanners: cues.slice(end)
+  }
+}
+
+/**
+ * Re-attaches leading and trailing non-dialogue banners to aligned dialogue cues.
+ */
+export function reattachEdgeBanners(
+  alignedDialogue: SrtCue[],
+  origDialogue: SrtCue[],
+  leadingBanners: SrtCue[],
+  trailingBanners: SrtCue[]
+): SrtCue[] {
+  if (alignedDialogue.length === 0 || origDialogue.length === 0) {
+    return alignedDialogue
+  }
+
+  const earliestAlignedStartMs = Math.min(...alignedDialogue.map((c) => c.startMs))
+  const leadShiftMs = earliestAlignedStartMs - origDialogue[0].startMs
+
+  const shiftedLeading: SrtCue[] = leadingBanners.map((b) => {
+    const startMs = Math.max(0, Math.round(b.startMs + leadShiftMs))
+    let endMs = Math.max(startMs + 500, Math.round(b.endMs + leadShiftMs))
+    if (earliestAlignedStartMs - startMs >= 1000 && endMs > earliestAlignedStartMs - 50) {
+      endMs = earliestAlignedStartMs - 50
+    }
+    return { ...b, startMs, endMs: Math.max(startMs + 500, endMs) }
+  })
+
+  const lastAligned = alignedDialogue[alignedDialogue.length - 1]
+  const lastOrig = origDialogue[origDialogue.length - 1]
+  const trailShiftMs = lastAligned.endMs - lastOrig.endMs
+
+  const shiftedTrailing: SrtCue[] = []
+  let prevTrailEnd = lastAligned.endMs + 200
+  for (const b of trailingBanners) {
+    const dur = Math.max(1000, b.endMs - b.startMs)
+    const startMs = Math.max(prevTrailEnd, Math.round(b.startMs + trailShiftMs))
+    const endMs = startMs + dur
+    shiftedTrailing.push({ ...b, startMs, endMs })
+    prevTrailEnd = endMs + 50
+  }
+
+  return [...shiftedLeading, ...alignedDialogue, ...shiftedTrailing].map((c, idx) => ({
+    ...c,
+    index: idx + 1
+  }))
 }
 
 /**
