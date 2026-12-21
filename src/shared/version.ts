@@ -1,4 +1,4 @@
-export const APP_VERSION = '2.4.3'
+export const APP_VERSION = '2.4.4'
 
 /**
  * Compare semantic versions (e.g., "2.2.0" vs "2.1.2")
