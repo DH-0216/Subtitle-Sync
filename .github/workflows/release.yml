@@ -50,7 +50,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: bin
-          key: engine-binaries-${{ runner.os }}-v1
+          # Rebuilt whenever the pinned versions in prepare-binaries.ps1 change
+          key: engine-binaries-${{ runner.os }}-${{ hashFiles('scripts/prepare-binaries.ps1') }}
 
       - name: Prepare engine binaries
         shell: pwsh

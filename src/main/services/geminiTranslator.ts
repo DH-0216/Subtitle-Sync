@@ -91,6 +91,30 @@ export function evictGeminiModel(modelId: string): void {
   }
 }
 
+/**
+ * Lists the models the key can use for generateContent. Shared by key verification (Settings) and translation.
+ */
+export async function fetchGeminiModelList(
+  apiKey: string
+): Promise<{ ok: boolean; models: any[]; error?: string }> {
+  const res = await fetch(getGeminiVerifyUrl(), {
+    headers: { 'x-goog-api-key': apiKey }
+  })
+  if (!res.ok) {
+    const errJson = await res.json().catch(() => null)
+    return { ok: false, models: [], error: errJson?.error?.message || `HTTP ${res.status}` }
+  }
+  const data = await res.json()
+  const rawList = Array.isArray(data?.models) ? data.models : []
+  return {
+    ok: true,
+    models: rawList.filter((m: any) => {
+      const methods = Array.isArray(m?.supportedGenerationMethods) ? m.supportedGenerationMethods : []
+      return methods.includes('generateContent')
+    })
+  }
+}
+
 export async function getActiveFallbackChain(
   apiKey: string,
   preferredModel?: string,
@@ -109,18 +133,9 @@ export async function getActiveFallbackChain(
   }
 
   try {
-    const res = await fetch(getGeminiVerifyUrl(), {
-      headers: { 'x-goog-api-key': apiKey }
-    })
+    const res = await fetchGeminiModelList(apiKey)
     if (res.ok) {
-      const data = await res.json()
-      const rawList = Array.isArray(data?.models) ? data.models : []
-      const rawIds = rawList
-        .filter((m: any) => {
-          const methods = Array.isArray(m?.supportedGenerationMethods) ? m.supportedGenerationMethods : []
-          return methods.includes('generateContent')
-        })
-        .map((m: any) => m.name || '')
+      const rawIds = res.models.map((m: any) => m.name || '')
 
       const baseChain = buildDynamicGeminiChain(rawIds)
       if (baseChain.length > 0) {
@@ -216,6 +231,7 @@ export async function translateCuesWithGemini(
     abortSignal?: AbortSignal
     targetLang?: string
     thinkingLevel?: GeminiThinkingLevel
+    onBatchComplete?: (translated: SrtCue[]) => void
   }
 ): Promise<SrtCue[]> {
   const target = options?.targetLang || 'si'
@@ -473,6 +489,7 @@ export async function translateCuesWithGemini(
       if (idx >= totalBatches) return
 
       batchResults[idx] = await translateSingleBatch(batches[idx])
+      options?.onBatchComplete?.(batchResults[idx])
       completedBatches++
       if (onProgress) {
         onProgress(completedBatches, totalBatches)

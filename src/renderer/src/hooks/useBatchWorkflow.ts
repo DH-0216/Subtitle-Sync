@@ -55,6 +55,56 @@ interface UseBatchWorkflowOptions {
   onOpenSettingsAiTab?: () => void
 }
 
+/** Gives each unpaired, unfinished video its best match from subs (each sub used once). Pure. */
+function pairFolderSubtitles(items: BatchItem[], subs: string[]): { updated: BatchItem[]; newlyPaired: number } {
+  const updated = [...items]
+  const remaining = [...subs]
+  let newlyPaired = 0
+  for (let i = 0; i < updated.length && remaining.length > 0; i++) {
+    const it = updated[i]
+    if (it.videoPath && !it.subPath && it.status !== 'completed') {
+      const matches = matchVideosWithSubtitles([it.videoPath], remaining)
+      if (matches[0]?.subPath) {
+        const sub = matches[0].subPath
+        const idx = remaining.indexOf(sub)
+        if (idx !== -1) remaining.splice(idx, 1)
+        updated[i] = {
+          ...it,
+          subPath: sub,
+          confidence: matches[0].confidence,
+          episodeLabel: it.episodeLabel || matches[0].episodeLabel
+        }
+        newlyPaired++
+      }
+    }
+  }
+  return { updated, newlyPaired }
+}
+
+/** Subtitles in the folders of the given videos (plus one subfolder level, e.g. Subs/). */
+async function findSubtitlesNextToVideos(videoPaths: string[]): Promise<string[]> {
+  const parentDirs = Array.from(
+    new Set(
+      videoPaths
+        .map((p) => {
+          const idx = Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\'))
+          return idx !== -1 ? p.substring(0, idx) : ''
+        })
+        .filter(Boolean)
+    )
+  )
+  const found: string[] = []
+  for (const dir of parentDirs) {
+    try {
+      const res = await window.api.batch.scanFolder(dir, { recursive: false })
+      if (res?.subtitles?.length) {
+        found.push(...sanitizeFilePaths(res.subtitles).filter(isSubtitleFile))
+      }
+    } catch {}
+  }
+  return found
+}
+
 export function useBatchWorkflow(options: UseBatchWorkflowOptions = {}) {
   const settingsStore = useSettingsStore()
   const logStore = useLogStore()
@@ -229,52 +279,15 @@ export function useBatchWorkflow(options: UseBatchWorkflowOptions = {}) {
           const unpaired = currentItems.filter((it) => it.videoPath && !it.subPath && it.status !== 'completed')
           if (unpaired.length === 0) return
 
-          const parentDirs = Array.from(
-            new Set(
-              unpaired.map((it) => {
-                const p = it.videoPath!
-                const idx = Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\'))
-                return idx !== -1 ? p.substring(0, idx) : ''
-              }).filter(Boolean)
-            )
-          )
-
-          const discoveredSubs: string[] = []
-          for (const dir of parentDirs) {
-            const res = await window.api.batch.scanFolder(dir)
-            if (res?.subtitles?.length) {
-              discoveredSubs.push(...sanitizeFilePaths(res.subtitles).filter(isSubtitleFile))
-            }
-          }
+          const discoveredSubs = await findSubtitlesNextToVideos(unpaired.map((it) => it.videoPath!))
 
           if (discoveredSubs.length > 0) {
-            setItems((prev) => {
-              let updated = [...prev]
-              const remaining = [...discoveredSubs]
-              let newlyPaired = 0
-              for (let i = 0; i < updated.length && remaining.length > 0; i++) {
-                const it = updated[i]
-                if (it.videoPath && !it.subPath && it.status !== 'completed') {
-                  const matches = matchVideosWithSubtitles([it.videoPath], remaining)
-                  if (matches[0]?.subPath) {
-                    const sub = matches[0].subPath
-                    const idx = remaining.indexOf(sub)
-                    if (idx !== -1) remaining.splice(idx, 1)
-                    updated[i] = {
-                      ...it,
-                      subPath: sub,
-                      confidence: matches[0].confidence,
-                      episodeLabel: it.episodeLabel || matches[0].episodeLabel
-                    }
-                    newlyPaired++
-                  }
-                }
-              }
-              if (newlyPaired > 0) {
-                toast.success(`Auto-paired ${newlyPaired} subtitle(s) from video folder!`)
-              }
-              return updated
-            })
+            // The updater stays pure (React may run it twice); the count for the toast comes from a dry run
+            const { newlyPaired } = pairFolderSubtitles(itemsRef.current, discoveredSubs)
+            if (newlyPaired > 0) {
+              setItems((prev) => pairFolderSubtitles(prev, discoveredSubs).updated)
+              toast.success(`Auto-paired ${newlyPaired} subtitle(s) from video folder!`)
+            }
           }
         } catch {}
       }, 50)
@@ -372,24 +385,7 @@ export function useBatchWorkflow(options: UseBatchWorkflowOptions = {}) {
         const sorted = naturalSortPaths(cleanPaths)
 
         if (batchMode === 'sync' && window.api?.batch?.scanFolder) {
-          const parentDirs = Array.from(
-            new Set(
-              sorted.map((p) => {
-                const idx = Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\'))
-                return idx !== -1 ? p.substring(0, idx) : ''
-              }).filter(Boolean)
-            )
-          )
-
-          const discoveredSubs: string[] = []
-          for (const dir of parentDirs) {
-            try {
-              const res = await window.api.batch.scanFolder(dir)
-              if (res?.subtitles?.length) {
-                discoveredSubs.push(...sanitizeFilePaths(res.subtitles).filter(isSubtitleFile))
-              }
-            } catch {}
-          }
+          const discoveredSubs = await findSubtitlesNextToVideos(sorted)
 
           const matches = matchVideosWithSubtitles(sorted, discoveredSubs)
           const newItems: BatchItem[] = matches.map((m) => ({
@@ -787,7 +783,8 @@ export function useBatchWorkflow(options: UseBatchWorkflowOptions = {}) {
         // Multi-selection: Assign the best match or first to clicked item,
         // and intelligently pair the remaining subtitles with unpaired sync items in the queue!
         setItems((prev) => {
-          let updated = [...prev]
+          // Copy the items so the previous state is never mutated (memoized rows rely on new objects)
+          const updated = prev.map((it) => ({ ...it }))
           const targetItem = updated.find((it) => it.id === itemId)
           const remainingSubs = [...subs]
 

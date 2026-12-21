@@ -3,7 +3,7 @@ import { join, basename } from 'path'
 import * as fs from 'fs'
 import { probeVideoFile, findBinary, getSubtitleSyncDetails } from './media'
 import { SyncEngine } from './syncEngine'
-import { parseSrt, getUniqueFilePath, detectLeadingRecap, createRecapTrimmedSrt, readSubtitleFile } from './srtTools'
+import { parseSrt, getUniqueFilePath, detectLeadingRecap, createRecapTrimmedSrt, readSubtitleFile, assToSrtText } from './srtTools'
 import { analyzeRecommendation } from './recommender'
 import {
   getWhisperModelPath,
@@ -33,8 +33,8 @@ import {
   cancelUpdateDownload,
   restartAndInstallApp
 } from './updater'
-import { EXTERNAL_LINKS, getGeminiVerifyUrl } from '@shared/links'
-import { updateGeminiModelCache } from './services/geminiTranslator'
+import { updateGeminiModelCache, fetchGeminiModelList } from './services/geminiTranslator'
+import { fetchOpenAiModelIds } from './services/openaiTranslator'
 import { APP_VERSION } from '@shared/version'
 import { formatUserFriendlyError } from '@shared/errorUtils'
 import {
@@ -52,14 +52,47 @@ import {
 } from '@shared/fileSanitizer'
 import type { SyncMode, SyncReferenceType } from '@shared/syncModes'
 
+// Main-process errors also go to <userData>/logs/main.log so users can attach it to bug reports
+function writeErrorLog(kind: string, err: unknown): void {
+  try {
+    const logDir = join(app.getPath('userData'), 'logs')
+    fs.mkdirSync(logDir, { recursive: true })
+    const logFile = join(logDir, 'main.log')
+    // Keep the log small: start over once it passes 1 MB
+    if (fs.existsSync(logFile) && fs.statSync(logFile).size > 1024 * 1024) {
+      fs.renameSync(logFile, join(logDir, 'main.old.log'))
+    }
+    const detail = err instanceof Error ? err.stack || err.message : String(err)
+    fs.appendFileSync(logFile, `[${new Date().toISOString()}] v${APP_VERSION} ${kind}: ${detail}\n`, 'utf-8')
+  } catch {
+    // Logging must never crash the app
+  }
+}
+
 // Prevent unhandled errors (e.g. offline network sockets, unexpected stream breaks) from crashing the application
 process.on('uncaughtException', (err) => {
   console.error('[MAIN PROCESS] Uncaught exception safely handled:', err)
+  writeErrorLog('uncaughtException', err)
 })
 
 process.on('unhandledRejection', (reason) => {
   console.warn('[MAIN PROCESS] Unhandled rejection safely handled:', reason)
+  writeErrorLog('unhandledRejection', reason)
 })
+
+// A second copy would write the same settings and output files: focus the running window instead
+const hasSingleInstanceLock = app.requestSingleInstanceLock()
+if (!hasSingleInstanceLock) {
+  app.quit()
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore()
+      mainWindow.show()
+      mainWindow.focus()
+    }
+  })
+}
 
 let mainWindow: BrowserWindow | null = null
 let activeSyncEngine: SyncEngine | null = null
@@ -67,6 +100,23 @@ let activeSyncEngine: SyncEngine | null = null
 // Settings file
 const settingsDir = app.getPath('userData')
 const settingsFile = join(settingsDir, 'settings.json')
+
+// Only these keys may be written from the renderer (settings:save)
+const SETTINGS_KEYS = [
+  'theme',
+  'defaultMode',
+  'checkUpdates',
+  'autoDownloadUpdates',
+  'notificationsEnabled',
+  'defaultSubtitleFormat',
+  'saveBridgeFile',
+  'aiApiKey',
+  'aiProvider',
+  'aiModel',
+  'aiThinkingLevel',
+  'aiPrompt',
+  'aiPromptsByLang'
+] as const
 
 function encryptSecret(plainText: string): string | null {
   if (!plainText || typeof plainText !== 'string') return ''
@@ -132,7 +182,13 @@ function saveSettings(settings: any) {
       } catch {}
     }
 
-    const toSave = { ...existingOnDisk, ...settings }
+    const incoming: Record<string, unknown> = {}
+    if (settings && typeof settings === 'object' && !Array.isArray(settings)) {
+      for (const key of SETTINGS_KEYS) {
+        if (key in settings) incoming[key] = settings[key]
+      }
+    }
+    const toSave = { ...existingOnDisk, ...incoming }
 
     // Encrypt sensitive API key using OS DPAPI before writing to disk
     if (toSave.aiApiKey) {
@@ -140,10 +196,16 @@ function saveSettings(settings: any) {
       if (encrypted !== null) {
         toSave.aiApiKeyEncrypted = encrypted
       }
-      delete toSave.aiApiKey // Never persist plain-text key to disk JSON
+    } else if ('aiApiKey' in incoming) {
+      // An empty key means the user cleared it: drop the stored copy too, or it comes back on next load
+      delete toSave.aiApiKeyEncrypted
     }
+    delete toSave.aiApiKey // Never persist plain-text key to disk JSON
 
-    fs.writeFileSync(settingsFile, JSON.stringify(toSave, null, 2), 'utf-8')
+    // Write-then-rename so a crash mid-write cannot leave a truncated settings.json
+    const tmpFile = `${settingsFile}.tmp`
+    fs.writeFileSync(tmpFile, JSON.stringify(toSave, null, 2), 'utf-8')
+    fs.renameSync(tmpFile, settingsFile)
     return true
   } catch (e) {
     console.error('Failed to save settings:', e)
@@ -257,6 +319,7 @@ function createWindow(): void {
 }
 
 app.whenReady().then(() => {
+  if (!hasSingleInstanceLock) return
   if (process.platform === 'win32') {
     app.setAppUserModelId('com.subtitlesync.studio')
   }
@@ -467,32 +530,39 @@ app.whenReady().then(() => {
     return cleanPathString(res.filePaths[0])
   })
 
-  // IPC: Batch Folder Scanner (scans directory recursively for videos and subtitles)
-  ipcMain.handle('batch:scanFolder', async (_event, rawFolderPath: string) => {
+  // IPC: Batch Folder Scanner (videos and subtitles). A dropped folder is scanned 5 levels deep; looking for
+  // subtitles next to a video passes recursive=false (folder + one level, e.g. a Subs/ folder) so a video in
+  // e.g. Downloads does not walk the whole tree.
+  // Async fs so a big folder cannot freeze the app while it is scanned.
+  ipcMain.handle('batch:scanFolder', async (_event, rawFolderPath: string, options?: { recursive?: boolean }) => {
     const folderPath = cleanPathString(rawFolderPath)
     if (!folderPath || !fs.existsSync(folderPath)) return { videos: [], subtitles: [] }
 
     const videos: string[] = []
     const subtitles: string[] = []
+    const maxDepth = options?.recursive === false ? 1 : 5
 
-    const scanDir = (dir: string, depth = 0) => {
-      if (depth > 5) return
+    const scanDir = async (dir: string, depth = 0): Promise<void> => {
+      if (depth > maxDepth) return
       try {
-        const entries = fs.readdirSync(dir, { withFileTypes: true })
+        const entries = await fs.promises.readdir(dir, { withFileTypes: true })
         for (const entry of entries) {
           const fullPath = cleanPathString(join(dir, entry.name))
           if (entry.isDirectory()) {
-            scanDir(fullPath, depth + 1)
+            await scanDir(fullPath, depth + 1)
           } else if (entry.isFile()) {
+            const isVideo = isVideoFile(entry.name)
+            const isSub = !isVideo && isSubtitleFile(entry.name)
+            if (!isVideo && !isSub) continue
             try {
-              const stat = fs.statSync(fullPath)
+              const stat = await fs.promises.stat(fullPath)
               if (stat.size <= 0) continue
             } catch {
               continue
             }
-            if (isVideoFile(entry.name)) {
+            if (isVideo) {
               videos.push(fullPath)
-            } else if (isSubtitleFile(entry.name)) {
+            } else {
               subtitles.push(fullPath)
             }
           }
@@ -502,7 +572,7 @@ app.whenReady().then(() => {
       }
     }
 
-    scanDir(folderPath)
+    await scanDir(folderPath)
     return { videos, subtitles }
   })
 
@@ -616,22 +686,11 @@ app.whenReady().then(() => {
   ) => Promise<{ success: boolean; models: Array<{ id: string; name: string; description?: string }>; error?: string }>
 
   const fetchGeminiModels: ModelFetcher = async (cleanKey) => {
-    const url = getGeminiVerifyUrl()
-    const res = await fetch(url, {
-      headers: { 'x-goog-api-key': cleanKey }
-    })
+    const res = await fetchGeminiModelList(cleanKey)
     if (!res.ok) {
-      const errJson = await res.json().catch(() => null)
-      const errMsg = errJson?.error?.message || `HTTP ${res.status}`
-      return { success: false, models: [], error: errMsg }
+      return { success: false, models: [], error: res.error }
     }
-    const data = await res.json()
-    const rawList = Array.isArray(data?.models) ? data.models : []
-
-    const supported = rawList.filter((m: any) => {
-      const methods = Array.isArray(m?.supportedGenerationMethods) ? m.supportedGenerationMethods : []
-      return methods.includes('generateContent')
-    })
+    const supported = res.models
     const rawIds = supported.map((m: any) => (m.name || '').replace(/^models\//, ''))
     const orderedChain = buildDynamicGeminiChain(rawIds)
     updateGeminiModelCache(cleanKey, orderedChain)
@@ -658,20 +717,11 @@ app.whenReady().then(() => {
   }
 
   const fetchOpenAiModels: ModelFetcher = async (cleanKey) => {
-    const url = EXTERNAL_LINKS.OPENAI_MODELS_API
-    const res = await fetch(url, {
-      headers: { Authorization: `Bearer ${cleanKey}` }
-    })
+    const res = await fetchOpenAiModelIds(cleanKey)
     if (!res.ok) {
-      const errJson = await res.json().catch(() => null)
-      const errMsg = errJson?.error?.message || `HTTP ${res.status}`
-      return { success: false, models: [], error: errMsg }
+      return { success: false, models: [], error: res.error }
     }
-    const data = await res.json()
-    const rawList = Array.isArray(data?.data) ? data.data : []
-    const rawIds = rawList.map((m: any) => m.id || '')
-
-    const orderedChain = buildDynamicOpenAiChain(rawIds)
+    const orderedChain = buildDynamicOpenAiChain(res.ids)
     const formatted = orderedChain.map((id) => ({
       id,
       name: id,
@@ -771,7 +821,7 @@ app.whenReady().then(() => {
       if (!subPath || !fs.existsSync(subPath)) return null
       const stat = fs.statSync(subPath)
       if (!stat.isFile() || stat.size === 0) return null
-      const content = readSubtitleFile(subPath)
+      const content = assToSrtText(readSubtitleFile(subPath))
       const cues = parseSrt(content)
       const details = getSubtitleSyncDetails(subPath, cues, content)
       return {
@@ -793,7 +843,7 @@ app.whenReady().then(() => {
       const videoPath = cleanPathString(rawVideoPath)
       const subPath = cleanPathString(rawSubPath)
       const probeRes = await probeVideoFile(videoPath)
-      const content = readSubtitleFile(subPath)
+      const content = assToSrtText(readSubtitleFile(subPath))
       const cues = parseSrt(content)
       return analyzeRecommendation(
         probeRes.details,

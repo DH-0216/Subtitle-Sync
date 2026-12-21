@@ -16,6 +16,29 @@ if (-not (Test-Path $binDir)) {
 }
 
 # -----------------------------------------------------------------------------
+# Pinned engine versions. Every download is checked against these SHA-256 hashes,
+# so a changed or tampered upstream file stops the build instead of being shipped.
+# To upgrade: change the URL(s) and hash together (GitHub shows each release file's sha256).
+# -----------------------------------------------------------------------------
+$FfmpegUrls = @(
+    "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.1-essentials_build.zip",
+    "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip"
+)
+$FfmpegSha256 = "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd"
+$WhisperUrl = "https://github.com/ggml-org/whisper.cpp/releases/download/b5454/whisper-bin-x64.zip"
+$WhisperSha256 = "6ba69e3482d7826214f90a6a9c84ca07782aec1e1d0c6a7c30c994fd5d816ccb"
+$PythonPackages = @("ffsubsync==0.5.1", "pyinstaller==6.22.3", "auditok==0.5.2", "webrtcvad-wheels==2.0.14.post1")
+
+function Test-Sha256([string]$Path, [string]$Expected) {
+    $actual = (Get-FileHash -Path $Path -Algorithm SHA256).Hash.ToLower()
+    if ($actual -ne $Expected.ToLower()) {
+        Write-Host "[!] Checksum mismatch for $Path (expected $Expected, got $actual)" -ForegroundColor Red
+        return $false
+    }
+    return $true
+}
+
+# -----------------------------------------------------------------------------
 # 1. FFmpeg
 # -----------------------------------------------------------------------------
 $ffmpegPath = Join-Path $binDir "ffmpeg.exe"
@@ -32,18 +55,13 @@ if (Test-Path $ffmpegPath) {
         $zipPath = Join-Path $binDir "ffmpeg_temp.zip"
         $extractDir = Join-Path $binDir "ffmpeg_temp_extract"
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        $urls = @(
-            "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
-            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
-        )
-
         try {
             $downloaded = $false
-            foreach ($u in $urls) {
+            foreach ($u in $FfmpegUrls) {
                 try {
                     Write-Host "Connecting to: $u"
-                    Invoke-WebRequest -Uri $u -OutFile $zipPath -TimeoutSec 120 -UseBasicParsing
-                    if ((Test-Path $zipPath) -and ((Get-Item $zipPath).Length -gt 10000000)) {
+                    Invoke-WebRequest -Uri $u -OutFile $zipPath -TimeoutSec 300 -UseBasicParsing
+                    if ((Test-Path $zipPath) -and (Test-Sha256 $zipPath $FfmpegSha256)) {
                         $downloaded = $true
                         break
                     }
@@ -53,7 +71,7 @@ if (Test-Path $ffmpegPath) {
                 }
             }
             if (-not $downloaded) {
-                throw "Unable to download FFmpeg from any source."
+                throw "Unable to download FFmpeg with the expected checksum from any source."
             }
             Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
             $foundFfmpeg = Get-ChildItem -Path $extractDir -Filter "ffmpeg.exe" -Recurse | Select-Object -First 1
@@ -90,7 +108,7 @@ if ($needFfsubsync) {
     Write-Host "[...] Compiling standalone ffsubsync.exe with PyInstaller..." -ForegroundColor Yellow
     
     python -m pip install --upgrade pip --quiet --no-warn-script-location
-    python -m pip install ffsubsync pyinstaller auditok webrtcvad-wheels --quiet --no-warn-script-location
+    python -m pip install @PythonPackages --quiet --no-warn-script-location
     
     $hooksDir = Join-Path $workspaceRoot "pyinstaller_hooks"
     if (-not (Test-Path $hooksDir)) {
@@ -154,45 +172,19 @@ if ((Test-Path $whisperExe) -and (Test-Path $whisperDll)) {
     $extractDir = Join-Path $binDir "whisper_extract"
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     
-    $candidateUrls = [System.Collections.Generic.List[string]]::new()
-    
-    # Try fetching latest release asset from GitHub API
-    $apiHeaders = @{ 'User-Agent' = 'PowerShell' }
-    if ($env:GITHUB_TOKEN) {
-        $apiHeaders['Authorization'] = "Bearer $env:GITHUB_TOKEN"
-    }
-    try {
-        $releases = Invoke-RestMethod -Uri 'https://api.github.com/repos/ggml-org/whisper.cpp/releases' -Headers $apiHeaders -TimeoutSec 10 -UseBasicParsing
-        foreach ($r in $releases) {
-            $asset = $r.assets | Where-Object { $_.name -eq 'whisper-bin-x64.zip' } | Select-Object -First 1
-            if ($asset) {
-                $candidateUrls.Add($asset.browser_download_url)
-                break
-            }
-        }
-    } catch {
-        Write-Host "Notice: Using static release fallback URLs for whisper.cpp..." -ForegroundColor Gray
-    }
-    
-    $candidateUrls.Add('https://github.com/ggml-org/whisper.cpp/releases/download/b5454/whisper-bin-x64.zip')
-    $candidateUrls.Add('https://github.com/ggml-org/whisper.cpp/releases/download/b5130/whisper-bin-x64.zip')
-    
     $downloaded = $false
-    foreach ($u in $candidateUrls) {
+    for ($attempt = 1; $attempt -le 2 -and -not $downloaded; $attempt++) {
         try {
-            Write-Host "Connecting to: $u" -ForegroundColor Gray
-            Invoke-WebRequest -Uri $u -OutFile $zipPath -TimeoutSec 60 -UseBasicParsing
-            if ((Test-Path $zipPath) -and ((Get-Item $zipPath).Length -gt 1000000)) {
-                $downloaded = $true
-                break
-            }
+            Write-Host "Connecting to: $WhisperUrl" -ForegroundColor Gray
+            Invoke-WebRequest -Uri $WhisperUrl -OutFile $zipPath -TimeoutSec 120 -UseBasicParsing
+            $downloaded = (Test-Path $zipPath) -and (Test-Sha256 $zipPath $WhisperSha256)
         } catch {
-            continue
+            Write-Host "[!] Download failed: $($_.Exception.Message)" -ForegroundColor Yellow
         }
     }
     
     if (-not $downloaded) {
-        throw "Unable to download valid whisper-bin-x64.zip from any candidate URL."
+        throw "Unable to download whisper-bin-x64.zip with the expected checksum."
     }
     
     try {

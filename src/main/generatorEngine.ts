@@ -1,8 +1,9 @@
 import { app } from 'electron'
 import { join } from 'path'
 import * as fs from 'fs'
+import * as crypto from 'crypto'
 import { findBinary, killProcessTree } from './media'
-import { parseSrt, writeSrt, removeHallucinationLoops, getUniqueFilePath, cleanSdhFromCues, readSubtitleFile } from './srtTools'
+import { parseSrt, writeSrt, removeHallucinationLoops, getUniqueFilePath, cleanSdhFromCues, readSubtitleFile, assToSrtText } from './srtTools'
 import { cleanPathString } from '@shared/fileSanitizer'
 import { AiProviderId, GeminiThinkingLevel } from '@shared/aiModels'
 import { DEFAULT_AI_PROMPT, getLanguageConfig } from '@shared/translationPrompts'
@@ -78,14 +79,45 @@ const AI_TRANSLATION_HANDLERS = {
       isCancelled: opts?.isCancelled || (() => isTranslationCancelled),
       abortSignal: opts?.abortSignal || activeTranslateAbortController?.signal,
       targetLang: targetLang || 'si',
-      thinkingLevel: opts?.thinkingLevel
+      thinkingLevel: opts?.thinkingLevel,
+      onBatchComplete: opts?.onBatchComplete
     }),
   openai: (cues: any[], apiKey: string, model?: string, prompt?: string, onLog?: any, onProg?: any, targetLang?: string, opts?: any) =>
     translateCuesWithOpenAI(cues, apiKey, model, prompt, onLog, onProg, {
       isCancelled: opts?.isCancelled || (() => isTranslationCancelled),
       abortSignal: opts?.abortSignal || activeTranslateAbortController?.signal,
-      targetLang: targetLang || 'si'
+      targetLang: targetLang || 'si',
+      onBatchComplete: opts?.onBatchComplete
     })
+}
+
+const TRANSLATION_CACHE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
+
+/**
+ * Finished batches of a translation are saved as they complete, so a run that fails or is cancelled
+ * part-way can be retried without paying for (or waiting on) the batches that already succeeded.
+ * The file name is a hash of everything that affects the result; it is deleted once a run completes.
+ */
+function getTranslationCachePath(cues: any[], keyParts: unknown[]): string | null {
+  try {
+    const dir = join(app.getPath('userData'), 'translation-cache')
+    fs.mkdirSync(dir, { recursive: true })
+    const now = Date.now()
+    for (const f of fs.readdirSync(dir)) {
+      const full = join(dir, f)
+      try {
+        if (now - fs.statSync(full).mtimeMs > TRANSLATION_CACHE_MAX_AGE_MS) fs.unlinkSync(full)
+      } catch {}
+    }
+    const hash = crypto
+      .createHash('sha256')
+      .update(JSON.stringify([keyParts, cues.map((c) => [c.index, c.startMs, c.endMs, c.text])]))
+      .digest('hex')
+      .slice(0, 32)
+    return join(dir, `${hash}.json`)
+  } catch {
+    return null
+  }
 }
 
 async function translateCuesViaAi(
@@ -103,7 +135,43 @@ async function translateCuesViaAi(
   if (!handler) {
     throw new Error(`Unsupported AI provider "${provider}".`)
   }
-  return handler(cues, apiKey, model, customPrompt, onLog, onProgress, targetLang, opts)
+
+  // Resume needs one entry per cue index; without unique indices just translate everything as before
+  const indicesUnique = new Set(cues.map((c) => c.index)).size === cues.length
+  const cachePath = indicesUnique
+    ? getTranslationCachePath(cues, [provider, model || 'auto', customPrompt || '', targetLang || '', opts?.thinkingLevel || ''])
+    : null
+  const done: Record<string, string> = {}
+  if (cachePath && fs.existsSync(cachePath)) {
+    try {
+      Object.assign(done, JSON.parse(fs.readFileSync(cachePath, 'utf-8')))
+    } catch {}
+  }
+  const pending = cues.filter((c) => typeof done[c.index] !== 'string')
+  if (pending.length < cues.length) {
+    onLog(`[AI TRANSLATION] Resuming earlier unfinished run: ${cues.length - pending.length}/${cues.length} cue(s) already translated.`)
+  }
+
+  const translated: any[] = pending.length > 0
+    ? await handler(pending, apiKey, model, customPrompt, onLog, onProgress, targetLang, {
+        ...opts,
+        onBatchComplete: (batch: any[]) => {
+          if (!cachePath) return
+          for (const c of batch) done[c.index] = c.text
+          try {
+            fs.writeFileSync(cachePath, JSON.stringify(done), 'utf-8')
+          } catch {}
+        }
+      })
+    : []
+
+  if (cachePath) {
+    try {
+      fs.unlinkSync(cachePath)
+    } catch {}
+  }
+  const byIndex = new Map(translated.map((c) => [c.index, c.text]))
+  return cues.map((c) => ({ ...c, text: byIndex.get(c.index) ?? done[c.index] ?? c.text }))
 }
 
 /**
@@ -156,7 +224,7 @@ export async function executeSubtitleGeneration(
       onEvent({ type: 'progress', percent: 10, message: 'Reading subtitle cues...' })
       onEvent({ type: 'log', message: `[SUBTITLE] Translating existing subtitle file: ${sourceSubPath}` })
 
-      const rawSrt = readSubtitleFile(sourceSubPath)
+      const rawSrt = assToSrtText(readSubtitleFile(sourceSubPath))
       const cues = parseSrt(rawSrt)
       if (!cues || cues.length === 0) {
         throw new Error('No valid subtitle cues found in the chosen subtitle file.')

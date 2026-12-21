@@ -133,10 +133,15 @@ export class SyncEngine {
       let estimatedProgress = 10
       const splitSegments: SplitSegmentInfo[] = []
 
-      const handleOutputChunk = (d: Buffer) => {
+      // A line can arrive split across two chunks; keep the unfinished tail per stream until its newline arrives
+      const pendingTail = new Map<NodeJS.ReadableStream, string>()
+      const handleOutputChunk = (stream: NodeJS.ReadableStream, d: Buffer | null) => {
+        const isFinal = d === null
+        const text = (pendingTail.get(stream) || '') + (d ? d.toString('utf-8') : '')
+        const lines = text.split(/\r?\n|\r/)
+        pendingTail.set(stream, isFinal ? '' : lines.pop() || '')
         if (this.cancelled) return
-        const text = d.toString('utf-8')
-        for (const line of text.split(/\r?\n/)) {
+        for (const line of lines) {
           const trimmed = line.trim()
           if (!trimmed) continue
           this.onLog(trimmed)
@@ -192,12 +197,17 @@ export class SyncEngine {
         }
       }
 
-      proc.stdout?.on('data', handleOutputChunk)
-      proc.stderr?.on('data', handleOutputChunk)
+      for (const stream of [proc.stdout, proc.stderr]) {
+        stream?.on('data', (d: Buffer) => handleOutputChunk(stream, d))
+      }
 
       proc.on('close', (code, signal) => {
         if (this.currentProc === proc) {
           this.currentProc = null
+        }
+        // Flush any last line that had no trailing newline
+        for (const stream of [proc.stdout, proc.stderr]) {
+          if (stream) handleOutputChunk(stream, null)
         }
         if (this.pendingPassResolve === resolve) {
           this.pendingPassResolve = null
@@ -298,16 +308,25 @@ export class SyncEngine {
     const tempDir = fs.mkdtempSync(join(os.tmpdir(), 'subsync_smart_'))
     const passes = options.referenceSubPath
       ? [
-          { name: 'Base search', flags: [] },
-          { name: 'Wide search (±15m)', flags: ['--max-offset-seconds', '900'] },
-          { name: 'Speed drift correction (--gss)', flags: ['--gss'] }
+          { name: 'Base search', flags: [] as string[], reuseSpeech: false },
+          { name: 'Wide search (±15m)', flags: ['--max-offset-seconds', '900'], reuseSpeech: false },
+          { name: 'Speed drift correction (--gss)', flags: ['--gss'], reuseSpeech: false }
         ]
       : [
-          { name: 'Base search', flags: [] },
-          { name: 'Wide search (±15m)', flags: ['--max-offset-seconds', '900'] },
-          { name: 'Speed drift correction (--gss)', flags: ['--gss'] },
-          { name: 'Auditok speech detector', flags: ['--vad', 'auditok'] }
+          { name: 'Base search', flags: [] as string[], reuseSpeech: false },
+          { name: 'Wide search (±15m)', flags: ['--max-offset-seconds', '900'], reuseSpeech: true },
+          { name: 'Speed drift correction (--gss)', flags: ['--gss'], reuseSpeech: true },
+          { name: 'Auditok speech detector', flags: ['--vad', 'auditok'], reuseSpeech: false }
         ]
+
+    // The video's speech is detected once: pass 1 saves it (--serialize-speech writes <video name>.npz next to
+    // the video) and the passes using the same detector read that file instead of decoding the movie again.
+    // Skipped if a file with that name already exists, so a user's own file is never overwritten or moved.
+    const videoNpzPath = !options.referenceSubPath && options.video ? options.video.replace(/\.[^./\\]+$/, '') + '.npz' : ''
+    let serializeSpeech = Boolean(videoNpzPath) && !fs.existsSync(videoNpzPath)
+    const createdVideoNpz = serializeSpeech
+    let speechCachePath: string | null = null
+    const extraWithoutStream = options.subFps ? ['--sub-fps', String(options.subFps)] : []
 
     let bestScore = -Infinity
     let bestFile: string | null = null
@@ -323,18 +342,37 @@ export class SyncEngine {
         this.onLog(`\n--- Pass ${i + 1}/${passes.length}: ${p.name} ---`)
 
         const passOut = join(tempDir, `pass_${i}.srt`)
-        const flags = [...extraBase, ...p.flags]
+        const useCache = p.reuseSpeech && speechCachePath !== null
+        // The cached speech already comes from the chosen audio track, so no --reference-stream with it
+        const flags = useCache ? [...extraWithoutStream, ...p.flags] : [...extraBase, ...p.flags]
+        const passRef = useCache ? (speechCachePath as string) : referenceInput
+        const serializeThisPass = i === 0 && serializeSpeech
+        const onPassProgress = (passPct: number) => {
+          const overallPct = Math.min(98, Math.round(passBasePct + passPct * (passWeight / 100)))
+          this.onProgress(overallPct, `${statusText} - ${overallPct}%`)
+        }
 
-        const res = await this.runSinglePass(
-          referenceInput,
+        let res = await this.runSinglePass(
+          passRef,
           options.sub,
           passOut,
-          flags,
-          (passPct) => {
-            const overallPct = Math.min(98, Math.round(passBasePct + passPct * (passWeight / 100)))
-            this.onProgress(overallPct, `${statusText} - ${overallPct}%`)
-          }
+          serializeThisPass ? [...flags, '--serialize-speech'] : flags,
+          onPassProgress
         )
+        if (serializeThisPass && res.code !== 0 && !this.cancelled) {
+          // Saving the speech file can fail (e.g. read-only folder): run the pass again exactly as before
+          this.onLog('[SMART] Could not cache speech data; running pass 1 again without it.')
+          serializeSpeech = false
+          res = await this.runSinglePass(passRef, options.sub, passOut, flags, onPassProgress)
+        }
+        if (serializeThisPass && fs.existsSync(videoNpzPath)) {
+          try {
+            const cached = join(tempDir, 'speech.npz')
+            fs.copyFileSync(videoNpzPath, cached)
+            fs.unlinkSync(videoNpzPath)
+            speechCachePath = cached
+          } catch {}
+        }
         const currentScore = res.score ?? 0
 
         this.onLog(`Pass ${i + 1} finished with score: ${res.score ?? 'N/A'}`)
@@ -355,6 +393,12 @@ export class SyncEngine {
       try {
         fs.rmSync(tempDir, { recursive: true, force: true })
       } catch (e) {}
+      // Never leave our speech cache file in the user's video folder (e.g. after cancel)
+      if (createdVideoNpz && fs.existsSync(videoNpzPath)) {
+        try {
+          fs.unlinkSync(videoNpzPath)
+        } catch (e) {}
+      }
       if (this.cancelled && fs.existsSync(options.out)) {
         try {
           fs.unlinkSync(options.out)

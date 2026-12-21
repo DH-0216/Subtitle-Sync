@@ -35,7 +35,72 @@ export function readSubtitleFile(filePath: string): string {
   if (buf.length >= 4 && buf[0] !== 0 && buf[1] === 0 && buf[2] !== 0 && buf[3] === 0) {
     return buf.toString('utf16le').replace(/^\uFEFF/, '')
   }
-  return buf.toString('utf8').replace(/^\uFEFF/, '')
+  return decodeUtf8OrLegacy(buf).replace(/^\uFEFF/, '')
+}
+
+/**
+ * Strict UTF-8 first; files saved in an old Windows codepage (common for downloaded subtitles)
+ * are not valid UTF-8 and would otherwise turn every accented letter into U+FFFD.
+ */
+export function decodeUtf8OrLegacy(buf: Buffer): string {
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(buf)
+  } catch {
+    // shortcut: always Western European (windows-1252); Cyrillic/Arabic/Greek files need codepage detection (e.g. chardet) to decode correctly
+    return new TextDecoder('windows-1252').decode(buf)
+  }
+}
+
+/**
+ * Converts ASS/SSA [Events] Dialogue lines into SRT text so the cue parser can read them.
+ * Returns the input unchanged when it is not ASS/SSA.
+ */
+export function assToSrtText(content: string): string {
+  if (!/^\s*\[Script Info\]/im.test(content) || !/^Dialogue:/m.test(content)) return content
+
+  const assTime = (t: string): number | null => {
+    const m = t.trim().match(/^(\d+):(\d{1,2}):(\d{1,2})[.:](\d{1,3})$/)
+    if (!m) return null
+    const frac = parseInt(m[4].padEnd(3, '0').slice(0, 3), 10)
+    return parseInt(m[1], 10) * 3600000 + parseInt(m[2], 10) * 60000 + parseInt(m[3], 10) * 1000 + frac
+  }
+
+  let fields = ['layer', 'start', 'end', 'style', 'name', 'marginl', 'marginr', 'marginv', 'effect', 'text']
+  let inEvents = false
+  const cues: SrtCue[] = []
+  for (const rawLine of content.replace(/\r\n?/g, '\n').split('\n')) {
+    const line = rawLine.trim()
+    if (/^\[.*\]$/.test(line)) {
+      inEvents = line.toLowerCase() === '[events]'
+      continue
+    }
+    if (!inEvents) continue
+    if (/^Format:/i.test(line)) {
+      fields = line.slice(7).split(',').map((f) => f.trim().toLowerCase())
+      continue
+    }
+    if (!/^Dialogue:/i.test(line)) continue
+
+    // Text is the last field and may itself contain commas
+    const parts = line.slice(9).split(',')
+    const head = parts.slice(0, fields.length - 1).map((p) => p.trim())
+    const textRaw = parts.slice(fields.length - 1).join(',')
+    const startMs = assTime(head[fields.indexOf('start')] ?? '')
+    const endMs = assTime(head[fields.indexOf('end')] ?? '')
+    if (startMs === null || endMs === null) continue
+    const text = textRaw
+      .replace(/\{[^}]*\}/g, '')
+      .replace(/\\[Nn]/g, '\n')
+      .replace(/\\h/g, ' ')
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .join('\n')
+    if (!text) continue
+    cues.push({ index: cues.length + 1, startMs, endMs, text })
+  }
+  cues.sort((a, b) => a.startMs - b.startMs)
+  return writeSrt(cues)
 }
 
 export function parseSrtTimestamp(ts: string): number | null {

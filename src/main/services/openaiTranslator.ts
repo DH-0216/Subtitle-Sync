@@ -1,17 +1,34 @@
 import { SrtCue, sanitizeSinhalaScript } from '../srtTools'
-import { buildDynamicOpenAiChain } from '@shared/aiModels'
+import { AI_MODELS_CONFIG, buildDynamicOpenAiChain } from '@shared/aiModels'
 import { DEFAULT_AI_PROMPT } from '@shared/translationPrompts'
+import { EXTERNAL_LINKS } from '@shared/links'
+
+const OPENAI_CHAT_URL = 'https://api.openai.com/v1/chat/completions'
+const OPENAI_BATCH_SIZE = 30
+
+/**
+ * Lists the model ids the key can use. Shared by key verification (Settings) and translation.
+ */
+export async function fetchOpenAiModelIds(
+  apiKey: string
+): Promise<{ ok: boolean; ids: string[]; error?: string }> {
+  const res = await fetch(EXTERNAL_LINKS.OPENAI_MODELS_API, {
+    headers: { Authorization: `Bearer ${apiKey}` }
+  })
+  if (!res.ok) {
+    const errJson = await res.json().catch(() => null)
+    return { ok: false, ids: [], error: errJson?.error?.message || `HTTP ${res.status}` }
+  }
+  const data = await res.json()
+  const rawList = Array.isArray(data?.data) ? data.data : []
+  return { ok: true, ids: rawList.map((m: any) => m.id || '') }
+}
 
 export async function getOpenAiCandidateModels(apiKey: string, preferredModel?: string): Promise<string[]> {
   try {
-    const res = await fetch('https://api.openai.com/v1/models', {
-      headers: { Authorization: `Bearer ${apiKey}` }
-    })
+    const res = await fetchOpenAiModelIds(apiKey)
     if (res.ok) {
-      const data = await res.json()
-      const rawList = Array.isArray(data?.data) ? data.data : []
-      const rawIds = rawList.map((m: any) => m.id || '')
-      return buildDynamicOpenAiChain(rawIds, preferredModel)
+      return buildDynamicOpenAiChain(res.ids, preferredModel)
     }
   } catch {
     // fallback
@@ -27,6 +44,14 @@ function cleanTranslationText(text: string, targetLang?: string): string {
   return text.replace(/[ \t]{2,}/g, ' ').trim()
 }
 
+function buildRequestSignal(abortSignal?: AbortSignal): AbortSignal {
+  const timeoutSignal = AbortSignal.timeout(AI_MODELS_CONFIG.REQUEST_TIMEOUT_MS)
+  if (abortSignal && typeof AbortSignal.any === 'function') {
+    return AbortSignal.any([abortSignal, timeoutSignal])
+  }
+  return abortSignal || timeoutSignal
+}
+
 export async function translateCuesWithOpenAI(
   cues: SrtCue[],
   apiKey: string,
@@ -38,6 +63,7 @@ export async function translateCuesWithOpenAI(
     isCancelled?: () => boolean
     abortSignal?: AbortSignal
     targetLang?: string
+    onBatchComplete?: (translated: SrtCue[]) => void
   }
 ): Promise<SrtCue[]> {
   const candidateModels = await getOpenAiCandidateModels(apiKey, modelChoice)
@@ -46,57 +72,59 @@ export async function translateCuesWithOpenAI(
     : (candidateModels[0] || 'gpt-4o-mini')
 
   onLog(`[AI TRANSLATION] Initiating OpenAI (${currentModel}) translation...`)
-  const batchSize = 30
-  const translatedCues: SrtCue[] = []
   const instruction = customPrompt && customPrompt.trim().length > 0 ? customPrompt.trim() : DEFAULT_AI_PROMPT
-  const totalBatches = Math.ceil(cues.length / batchSize)
-
-  for (let i = 0; i < cues.length; i += batchSize) {
+  const batches: Array<{ batchIdx: number; startIdx: number; cues: SrtCue[] }> = []
+  for (let i = 0; i < cues.length; i += OPENAI_BATCH_SIZE) {
+    batches.push({ batchIdx: batches.length + 1, startIdx: i, cues: cues.slice(i, i + OPENAI_BATCH_SIZE) })
+  }
+  const totalBatches = batches.length
+  const throwIfCancelled = () => {
     if (options?.isCancelled?.()) {
       throw new Error('Subtitle generation cancelled by user.')
     }
-    const batchIdx = Math.floor(i / batchSize) + 1
-    const batch = cues.slice(i, i + batchSize)
+  }
+  let rateLimitDetected = false
+
+  const translateSingleBatch = async (entry: { batchIdx: number; startIdx: number; cues: SrtCue[] }): Promise<SrtCue[]> => {
+    const { batchIdx, startIdx, cues: batch } = entry
+    throwIfCancelled()
     onLog(`[AI TRANSLATION] Translating batch ${batchIdx} of ${totalBatches}...`)
-    if (onProgress) {
-      onProgress(batchIdx, totalBatches)
-    }
 
-    const promptText = batch.map((c) => `[${c.index}] ${c.text.replace(/\n/g, ' ')}`).join('\n')
+    // The lines just before the batch help the model keep tone, names and pronouns consistent
+    const contextCues = cues.slice(Math.max(0, startIdx - AI_MODELS_CONFIG.CONTEXT_WINDOW_CUES), startIdx)
+    const contextBlock = contextCues.length > 0
+      ? `Previous lines, for context only (do NOT translate or output these):\n${contextCues
+          .map((c) => `- ${c.text.replace(/\n/g, ' ')}`)
+          .join('\n')}\n\nTranslate these lines:\n`
+      : ''
 
-    let batchSuccess = false
+    const lineMap: Record<number, string> = {}
     let lastErrDetail = ''
-    let lineMap: Record<number, string> = {}
-    const maxRetries = 3
+    const maxRetries = AI_MODELS_CONFIG.MAX_RETRIES
+    const missingCues = () => batch.filter((c) => !lineMap[c.index])
 
-    for (let attempt = 1; attempt <= maxRetries; attempt++) {
-      if (options?.isCancelled?.()) {
-        throw new Error('Subtitle generation cancelled by user.')
-      }
+    for (let attempt = 1; attempt <= maxRetries && missingCues().length > 0; attempt++) {
+      throwIfCancelled()
+      const pending = missingCues()
+      const promptText = pending.map((c) => `[${c.index}] ${c.text.replace(/\n/g, ' ')}`).join('\n')
+      let madeProgress = false
 
-      const activeCandidates = [
-        currentModel,
-        ...candidateModels.filter((m) => m !== currentModel)
-      ]
-
+      const activeCandidates = [currentModel, ...candidateModels.filter((m) => m !== currentModel)]
       for (const model of activeCandidates) {
-        if (options?.isCancelled?.()) {
-          throw new Error('Subtitle generation cancelled by user.')
-        }
-
+        throwIfCancelled()
         try {
-          const response = await fetch('https://api.openai.com/v1/chat/completions', {
+          const response = await fetch(OPENAI_CHAT_URL, {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
               Authorization: `Bearer ${apiKey}`
             },
-            signal: options?.abortSignal,
+            signal: buildRequestSignal(options?.abortSignal),
             body: JSON.stringify({
               model,
               messages: [
                 { role: 'system', content: instruction },
-                { role: 'user', content: promptText }
+                { role: 'user', content: `${contextBlock}${promptText}` }
               ],
               temperature: 0.3
             })
@@ -108,53 +136,52 @@ export async function translateCuesWithOpenAI(
               onLog(`[AI TRANSLATION] Switched to active OpenAI model: ${model}`)
             }
             const data = await response.json()
-            const content = data?.choices?.[0]?.message?.content || ''
-
-            const parsedMap: Record<number, string> = {}
-            const lines = content.split('\n').filter((l: string) => l.trim().length > 0)
-            for (const l of lines) {
-              const m = l.match(/^\[(\d+)\]\s*(.*)$/)
-              if (m) {
-                const idx = parseInt(m[1], 10)
-                parsedMap[idx] = cleanTranslationText(m[2], options?.targetLang)
+            const content: string = data?.choices?.[0]?.message?.content || ''
+            for (const l of content.split('\n')) {
+              const m = l.trim().match(/^\[(\d+)\]\s*(.*)$/)
+              if (!m) continue
+              const idx = parseInt(m[1], 10)
+              const text = cleanTranslationText(m[2], options?.targetLang)
+              // Keep only lines we asked for; partial answers are kept and only the missing lines are re-sent
+              if (text && pending.some((c) => c.index === idx)) {
+                lineMap[idx] = text
+                madeProgress = true
               }
             }
-
-            const missing = batch.filter((c) => !parsedMap[c.index] || parsedMap[c.index].length === 0)
-            if (missing.length > 0 && attempt < maxRetries) {
-              onLog(`[AI TRANSLATION] Model missed ${missing.length} line(s) in batch ${batchIdx}. Retrying for complete translation...`)
-              continue
+            const remaining = missingCues().length
+            if (remaining > 0) {
+              lastErrDetail = `Model returned incomplete cues (${remaining} missing)`
+              if (attempt < maxRetries) {
+                onLog(`[AI TRANSLATION] Model missed ${remaining} line(s) in batch ${batchIdx}. Retrying only those lines...`)
+              }
             }
-
-            lineMap = parsedMap
-            batchSuccess = true
             break
           }
 
           const status = response.status
-          const errText = await response.text()
-          lastErrDetail = errText
-
-          const isRetryable = [429, 500, 502, 503, 504].includes(status)
-          if (isRetryable) {
+          lastErrDetail = await response.text()
+          if ([429, 500, 502, 503, 504].includes(status)) {
+            if (status === 429) rateLimitDetected = true
             onLog(`[AI TRANSLATION] OpenAI model '${model}' busy (${status}). Trying alternative...`)
             continue
           }
           break
         } catch (e: any) {
-          lastErrDetail = e.message
+          throwIfCancelled()
+          lastErrDetail = e?.name === 'TimeoutError'
+            ? `Request timed out after ${AI_MODELS_CONFIG.REQUEST_TIMEOUT_MS / 1000}s`
+            : (e?.message || 'Network error')
         }
       }
 
-      if (batchSuccess) break
-
-      if (attempt < maxRetries && !options?.isCancelled?.()) {
-        const delayMs = attempt * 2500
+      if (missingCues().length > 0 && attempt < maxRetries) {
+        const delayMs = madeProgress ? 800 : attempt * AI_MODELS_CONFIG.RETRY_BACKOFF_MS
         await new Promise((resolve) => setTimeout(resolve, delayMs))
       }
     }
 
-    if (!batchSuccess) {
+    const stillMissing = missingCues().length
+    if (stillMissing === batch.length) {
       let cleanErr = lastErrDetail
       try {
         const parsed = JSON.parse(lastErrDetail)
@@ -166,15 +193,34 @@ export async function translateCuesWithOpenAI(
       }
       throw new Error(`OpenAI API: ${cleanErr}`)
     }
+    if (stillMissing > 0) {
+      onLog(`[AI TRANSLATION] Notice: ${stillMissing} cue(s) in batch ${batchIdx} kept original text after ${maxRetries} attempts.`)
+    }
 
-    for (const c of batch) {
-      const trans = lineMap[c.index] ? cleanTranslationText(lineMap[c.index], options?.targetLang) : ''
-      translatedCues.push({
-        ...c,
-        text: trans || c.text
-      })
+    return batch.map((c) => ({ ...c, text: lineMap[c.index] || c.text }))
+  }
+
+  const batchResults: SrtCue[][] = new Array(totalBatches)
+  let nextBatchPointer = 0
+  let completedBatches = 0
+  const workerCount = Math.min(AI_MODELS_CONFIG.CONCURRENCY, Math.max(1, totalBatches))
+  const runWorker = async (workerIndex: number): Promise<void> => {
+    if (workerIndex > 0 && AI_MODELS_CONFIG.WORKER_STAGGER_MS > 0) {
+      await new Promise((resolve) => setTimeout(resolve, workerIndex * AI_MODELS_CONFIG.WORKER_STAGGER_MS))
+    }
+    while (true) {
+      throwIfCancelled()
+      // After a rate limit (429), continue with a single worker
+      if (rateLimitDetected && workerIndex > 0) return
+      const idx = nextBatchPointer++
+      if (idx >= totalBatches) return
+      batchResults[idx] = await translateSingleBatch(batches[idx])
+      options?.onBatchComplete?.(batchResults[idx])
+      completedBatches++
+      onProgress?.(completedBatches, totalBatches)
     }
   }
 
-  return translatedCues
+  await Promise.all(Array.from({ length: workerCount }, (_, idx) => runWorker(idx)))
+  return batchResults.flat()
 }

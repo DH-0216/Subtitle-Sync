@@ -1,0 +1,94 @@
+import { describe, it, expect, afterAll } from 'vitest'
+import * as fs from 'fs'
+import * as os from 'os'
+import { join } from 'path'
+import {
+  parseSrt,
+  writeSrt,
+  parseSrtTimestamp,
+  formatSrtTimestamp,
+  readSubtitleFile,
+  decodeUtf8OrLegacy,
+  assToSrtText
+} from '../src/main/srtTools'
+
+const tmpDir = fs.mkdtempSync(join(os.tmpdir(), 'srttools_test_'))
+afterAll(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
+
+const SAMPLE = '1\n00:00:01,000 --> 00:00:02,500\nHello there\n\n2\n00:00:03,000 --> 00:00:04,000\nLine one\nLine two\n'
+
+describe('timestamps', () => {
+  it('parses comma and dot milliseconds', () => {
+    expect(parseSrtTimestamp('01:02:03,456')).toBe(3723456)
+    expect(parseSrtTimestamp('00:00:01.5')).toBe(1500)
+  })
+  it('formats and clamps negatives to zero', () => {
+    expect(formatSrtTimestamp(3723456)).toBe('01:02:03,456')
+    expect(formatSrtTimestamp(-20)).toBe('00:00:00,000')
+  })
+})
+
+describe('parseSrt / writeSrt', () => {
+  it('parses cues including multi-line text', () => {
+    const cues = parseSrt(SAMPLE)
+    expect(cues).toHaveLength(2)
+    expect(cues[1]).toMatchObject({ startMs: 3000, endMs: 4000, text: 'Line one\nLine two' })
+  })
+  it('round-trips through writeSrt', () => {
+    const cues = parseSrt(SAMPLE)
+    expect(parseSrt(writeSrt(cues))).toEqual(cues)
+  })
+  it('handles CRLF and a BOM', () => {
+    expect(parseSrt('\uFEFF' + SAMPLE.replace(/\n/g, '\r\n'))).toHaveLength(2)
+  })
+})
+
+describe('readSubtitleFile encodings', () => {
+  const write = (name: string, buf: Buffer) => {
+    const p = join(tmpDir, name)
+    fs.writeFileSync(p, buf)
+    return p
+  }
+  const text = '1\n00:00:01,000 --> 00:00:02,000\nCafé déjà vu — ¿qué?\n'
+
+  it('reads UTF-8 with and without BOM', () => {
+    expect(readSubtitleFile(write('u8.srt', Buffer.from(text, 'utf8')))).toBe(text)
+    expect(readSubtitleFile(write('u8bom.srt', Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(text, 'utf8')])))).toBe(text)
+  })
+  it('reads UTF-16 LE with BOM', () => {
+    expect(readSubtitleFile(write('u16.srt', Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, 'utf16le')])))).toBe(text)
+  })
+  it('reads a Windows-1252 file without turning accents into U+FFFD', () => {
+    // "Café déjà" in windows-1252: é = 0xE9, à = 0xE0
+    const cp1252 = Buffer.from([0x43, 0x61, 0x66, 0xe9, 0x20, 0x64, 0xe9, 0x6a, 0xe0])
+    expect(decodeUtf8OrLegacy(cp1252)).toBe('Café déjà')
+    expect(readSubtitleFile(write('cp1252.srt', cp1252))).toBe('Café déjà')
+  })
+})
+
+describe('assToSrtText', () => {
+  const ASS = [
+    '[Script Info]',
+    'Title: test',
+    '',
+    '[V4+ Styles]',
+    'Format: Name, Fontname',
+    'Style: Default,Arial',
+    '',
+    '[Events]',
+    'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+    'Dialogue: 0,0:00:05.50,0:00:07.00,Default,,0,0,0,,{\\i1}Second{\\i0}, with a comma',
+    'Dialogue: 0,0:00:01.00,0:00:02.25,Default,,0,0,0,,First line\\NSecond row',
+    'Comment: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,not shown'
+  ].join('\r\n')
+
+  it('converts dialogue lines to sorted SRT cues', () => {
+    const cues = parseSrt(assToSrtText(ASS))
+    expect(cues).toHaveLength(2)
+    expect(cues[0]).toMatchObject({ startMs: 1000, endMs: 2250, text: 'First line\nSecond row' })
+    expect(cues[1]).toMatchObject({ startMs: 5500, endMs: 7000, text: 'Second, with a comma' })
+  })
+  it('leaves SRT content untouched', () => {
+    expect(assToSrtText(SAMPLE)).toBe(SAMPLE)
+  })
+})
