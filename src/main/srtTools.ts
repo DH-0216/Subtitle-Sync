@@ -238,8 +238,8 @@ export function cleanSdhFromCues(cues: SrtCue[]): SrtCue[] {
     // 3. Remove parenthesized sound descriptions and technical directions
     text = text.replace(PAREN_SOUND_REGEX, '').replace(PAREN_CAPS_REGEX, '')
 
-    // 4. Remove music note symbols
-    text = text.replace(/[♪♫♩♬]/g, '')
+    // 4. Remove music note symbols ('#' is a lyric marker in older files, but keep it before a number: "#1")
+    text = text.replace(/[♪♫♩♬]|#(?!\d)/g, '')
 
     // 5. Clean residual HTML styling tags (<font>, <i>, <b>, <u>)
     text = text.replace(/<\/?[a-z0-9]+[^>]*>/gi, '')

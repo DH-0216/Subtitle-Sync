@@ -48,7 +48,6 @@ let activeGenerateAbortController: AbortController | null = null
 let isTranslationCancelled = false
 let activeTranslateAbortController: AbortController | null = null
 
-let pendingGeneratorReject: ((err: Error) => void) | null = null
 const activeCreatedFiles = new Set<string>()
 
 function removeFile(filePath: string): void {
@@ -531,11 +530,6 @@ export function cancelSubtitleGeneration(job?: 'translate' | 'generate'): void {
         activeGenerateAbortController.abort()
       } catch {}
       activeGenerateAbortController = null
-    }
-    if (pendingGeneratorReject) {
-      const rej = pendingGeneratorReject
-      pendingGeneratorReject = null
-      rej(new Error('Subtitle generation cancelled by user.'))
     }
     cleanupActiveGenerationFiles()
   }

@@ -159,7 +159,9 @@ async function fetchReleaseChecksums(): Promise<Map<string, string>> {
     const res = await fetch(EXTERNAL_LINKS.GITHUB_LATEST_RELEASE_CHECKSUMS, {
       headers: {
         'User-Agent': `SubtitleSyncStudio/${APP_VERSION}`
-      }
+      },
+      // A stalled connection must not leave the update stuck on "verifying"
+      signal: AbortSignal.timeout(15_000)
     })
     if (!res.ok) {
       console.warn(`[UPDATER] SHA256SUMS.txt responded with HTTP ${res.status}`)

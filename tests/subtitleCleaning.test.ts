@@ -14,7 +14,11 @@ describe('cleanSdhFromCues', () => {
     expect(clean('[door slams]', '(sighs)', '♪ ♪', '(JOHN) Get down!')).toEqual(['Get down!'])
   })
 
-  it('keeps ordinary words in brackets and the # sign', () => {
+  it('strips # lyric markers', () => {
+    expect(clean('# Never gonna give you up #')).toEqual(['Never gonna give you up'])
+  })
+
+  it('keeps ordinary words in brackets and the # sign before a number', () => {
     expect(clean('I said (come here now)', "I'm your #1 fan")).toEqual(['I said (come here now)', "I'm your #1 fan"])
   })
 })
