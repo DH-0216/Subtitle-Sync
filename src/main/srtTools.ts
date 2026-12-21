@@ -488,6 +488,7 @@ export function repairSplitOutputWithTags(
   // or small segments jumping into an earlier/later scene).
   const runsBySize = runs.map((run, idx) => ({ run, idx })).sort((a, b) => b.run.count - a.run.count || a.idx - b.idx)
   const excludedRuns = new Set<number>()
+  const openingSceneCandidates: number[] = []
 
   if (majorRuns.length > 0) {
     for (const { run, idx: r } of runsBySize) {
@@ -556,9 +557,28 @@ export function repairSplitOutputWithTags(
         (isLast && offDiff < -jumpThreshold) ||
         minDist > 5
 
+      // A cold-open scene (before the intro) is a short run that legitimately needs its own, earlier
+      // shift when the other cut has no recap/intro before it. Runs about to be excluded that moved earlier
+      // without colliding are decided after all other runs (below); jumped recaps/credits collide.
+      if (shouldExclude && run.count >= 5 && offDiff < 0 && !collidesWithMajor && !collidingLarger) {
+        openingSceneCandidates.push(r)
+        continue
+      }
+
       if (shouldExclude) {
         excludedRuns.add(r)
         for (let i = run.startIdx; i <= run.endIdx; i++) {
+          excluded.add(i)
+        }
+      }
+    }
+
+    // Keep a candidate only if it is the opening scene: every earlier run is tiny (< 5 cues) or excluded
+    for (const r of openingSceneCandidates.sort((a, b) => a - b)) {
+      const isOpeningScene = runs.slice(0, r).every((earlier, e) => earlier.count < 5 || excludedRuns.has(e))
+      if (!isOpeningScene) {
+        excludedRuns.add(r)
+        for (let i = runs[r].startIdx; i <= runs[r].endIdx; i++) {
           excluded.add(i)
         }
       }
