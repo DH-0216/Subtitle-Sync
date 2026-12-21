@@ -104,10 +104,11 @@ export function assToSrtText(content: string): string {
 }
 
 export function parseSrtTimestamp(ts: string): number | null {
-  const match = ts.trim().match(/(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})/)
+  // Hours are optional: WebVTT allows "mm:ss.ttt"
+  const match = ts.trim().match(/(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[,.](\d{1,3})/)
   if (!match) return null
 
-  const hours = parseInt(match[1], 10)
+  const hours = parseInt(match[1] ?? '0', 10)
   const minutes = parseInt(match[2], 10)
   const seconds = parseInt(match[3], 10)
   const ms = parseInt(match[4].padEnd(3, '0').slice(0, 3), 10)
@@ -185,6 +186,13 @@ export function parseSrt(content: string): SrtCue[] {
       text
     })
   }
+
+  // A cue that ends before it starts is a typo; sync tools drop it, so give it up to 2s (never past the next cue)
+  cues.forEach((c, i) => {
+    if (c.endMs > c.startMs) return
+    const next = cues[i + 1]?.startMs ?? Infinity
+    c.endMs = next > c.startMs ? Math.min(c.startMs + 2000, next) : c.startMs + 2000
+  })
 
   return cues
 }
@@ -356,6 +364,29 @@ export function sanitizeOutputSrt(filePath: string): boolean {
 }
 
 /**
+ * True when tagged Split output moved cues in constant-offset segments (as --no-fix-framerate should).
+ * ffsubsync's split search can still re-scale speed; then offsets creep from cue to cue and the
+ * output stacks dialogue (e.g. hundreds of cues squeezed into the last minutes).
+ */
+export function hasSteadySegmentOffsets(anchorCues: SrtCue[], taggedOutCues: SrtCue[]): boolean {
+  const offsets = new Map<number, number>()
+  for (const c of taggedOutCues) {
+    const m = c.text.match(/^\[#(\d+)\]/)
+    const idx = m ? parseInt(m[1], 10) : -1
+    if (idx >= 0 && idx < anchorCues.length) offsets.set(idx, c.startMs - anchorCues[idx].startMs)
+  }
+  let pairs = 0
+  let steady = 0
+  for (const [idx, off] of offsets) {
+    const next = offsets.get(idx + 1)
+    if (next === undefined) continue
+    pairs++
+    if (Math.abs(next - off) <= 50) steady++
+  }
+  return pairs < 10 || steady / pairs >= 0.5
+}
+
+/**
  * Tags each cue's text with its Pass-1 index `[#idx]` so Split Sync output
  * (which ffsubsync sorts by timestamp) can be mapped back to exact original cue order.
  */
@@ -411,7 +442,8 @@ export function repairSplitOutputWithTags(
     return { cues: pass2RawCues, fixedCount: 0 }
   }
 
-  // 1. Group non-missing cues sharing a similar offset (+/-2500ms, allowing <= 2 missing cues in between) into runs
+  // 1. Group non-missing cues sharing a similar offset (+/-2500ms) into runs; missing cues in between
+  //    (e.g. lyrics/banners left out of Pass 2) don't split a run, since the offset already tells the scene.
   interface OffsetRun {
     startIdx: number
     endIdx: number
@@ -423,7 +455,7 @@ export function repairSplitOutputWithTags(
     if (entries[i].missing) continue
     const off = entries[i].p2.startMs - entries[i].p1.startMs
     const prevRun = runs[runs.length - 1]
-    if (prevRun && i - prevRun.endIdx <= 3 && Math.abs(off - prevRun.offset) <= 2500) {
+    if (prevRun && Math.abs(off - prevRun.offset) <= 2500) {
       prevRun.endIdx = i
       prevRun.count++
     } else {
@@ -900,9 +932,20 @@ const BANNER_EXTRA_KEYWORDS = [
   'ripped by'
 ]
 
+function isBannerText(text: string): boolean {
+  const lower = text.toLowerCase()
+  return isCreditCue(lower) || BANNER_EXTRA_KEYWORDS.some((kw) => lower.includes(kw))
+}
+
+/** Song lyrics (♪) and site/credit banners anywhere in the file: lines with no spoken counterpart to align to. */
+export function isNonDialogueCue(text: string): boolean {
+  const plain = text.replace(/<\/?[^>]+>/g, '').trim()
+  return /^[♪♫]|[♪♫]$/.test(plain) || isBannerText(plain)
+}
+
 function isNonDialogueBannerCue(cue: SrtCue, index: number, totalCount: number): boolean {
   const lower = cue.text.toLowerCase()
-  if (isCreditCue(lower) || BANNER_EXTRA_KEYWORDS.some((kw) => lower.includes(kw))) {
+  if (isBannerText(lower)) {
     return true
   }
   const isEdge = index < 5 || index >= totalCount - 5

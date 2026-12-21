@@ -3,6 +3,7 @@ import * as fs from 'fs'
 import * as os from 'os'
 import { join } from 'path'
 import {
+  isNonDialogueCue,
   parseSrt,
   writeSrt,
   parseSrtTimestamp,
@@ -21,6 +22,7 @@ describe('timestamps', () => {
   it('parses comma and dot milliseconds', () => {
     expect(parseSrtTimestamp('01:02:03,456')).toBe(3723456)
     expect(parseSrtTimestamp('00:00:01.5')).toBe(1500)
+    expect(parseSrtTimestamp('01:02.500')).toBe(62500) // WebVTT without hours
   })
   it('formats and clamps negatives to zero', () => {
     expect(formatSrtTimestamp(3723456)).toBe('01:02:03,456')
@@ -90,5 +92,28 @@ describe('assToSrtText', () => {
   })
   it('leaves SRT content untouched', () => {
     expect(assToSrtText(SAMPLE)).toBe(SAMPLE)
+  })
+})
+
+describe('parseSrt timing repair', () => {
+  it('gives a cue that ends before it starts a 2s duration instead of dropping it', () => {
+    const cues = parseSrt('1\n00:32:29,500 --> 00:32:27,440\nHello\n')
+    expect(cues[0].startMs).toBe(1949500)
+    expect(cues[0].endMs).toBe(1951500)
+  })
+})
+
+describe('isNonDialogueCue', () => {
+  it('flags song lyrics and site banners but not dialogue', () => {
+    expect(isNonDialogueCue('<font color="#00ff00">♪ If I had a heart ♪</font>')).toBe(true)
+    expect(isNonDialogueCue('Subtitles from www.baiscopelk.com')).toBe(true)
+    expect(isNonDialogueCue('Sit down, Kalf.')).toBe(false)
+  })
+})
+
+describe('parseSrt timing repair cap', () => {
+  it('never stretches a repaired cue past the next cue', () => {
+    const cues = parseSrt('1\n00:00:10,000 --> 00:00:09,000\nA\n\n2\n00:00:11,000 --> 00:00:12,000\nB\n')
+    expect(cues[0].endMs).toBe(11000)
   })
 })

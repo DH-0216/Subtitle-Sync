@@ -13,6 +13,8 @@ import {
   writeSrt,
   tagSrtCuesForSplit,
   repairSplitOutputWithTags,
+  hasSteadySegmentOffsets,
+  isNonDialogueCue,
   readSubtitleFile,
   splitEdgeBanners,
   reattachEdgeBanners,
@@ -36,14 +38,37 @@ export type LogCallback = (line: string) => void
 export type StatusCallback = (status: string) => void
 export type ProgressCallback = (percent: number, message?: string) => void
 
-const SCORE_REGEX = /score\D{0,6}(-?\d+(?:\.\d+)?)/i
+export const SCORE_REGEX = /score\D{0,6}(-?\d+(?:\.\d+)?)/i
 const PERCENT_REGEX = /(?:^|\D)(\d{1,3})%(?:\D|$)/
-const OFFSET_SEC_REGEX = /offset\s+seconds:\s*(-?\d+(?:\.\d+)?)/i
-const SPLIT_SEG_REGEX = /(\d+)\s+cue\(s\)\s+offset\s+(-?\d+(?:\.\d+)?)s/i
+export const OFFSET_SEC_REGEX = /offset\s+seconds:\s*(-?\d+(?:\.\d+)?)/i
+export const SPLIT_SEG_REGEX = /(\d+)\s+cue\(s\)\s+offset\s+(-?\d+(?:\.\d+)?)s/i
 
 export interface SplitSegmentInfo {
   cues: number
   offsetSec: number
+}
+
+/**
+ * Next, wider Pass 2 search window when a big scene (>= 25 cues) hit the current window's edge:
+ * 1.5x the first window, then ±900s. Jumping straight to ±900s lets ffsubsync re-scale speed.
+ */
+export function nextPass2Window(currentMaxSec: number, firstMaxSec: number, segments: SplitSegmentInfo[]): number | null {
+  if (currentMaxSec >= 900) return null
+  if (!segments.some((seg) => seg.cues >= 25 && Math.abs(seg.offsetSec) >= currentMaxSec - 5)) return null
+  const step = Math.min(900, Math.round(firstMaxSec * 1.5))
+  return currentMaxSec < step ? step : 900
+}
+
+/** True when `shifted` is `orig` re-timed at a different speed (e.g. 23.976 -> 25 fps), not only offset. */
+export function isSpeedScaled(orig: SrtCue[], shifted: SrtCue[]): boolean {
+  if (shifted.length < 2 || orig.length < shifted.length) return false
+  // Pass 1 may drop cues (start < 0), so pair its first/last cue with the original cue of the same text
+  const first = orig.findIndex((c) => c.text.trim() === shifted[0].text.trim())
+  const last = orig[orig.length - 1]
+  if (first < 0 || last.text.trim() !== shifted[shifted.length - 1].text.trim()) return false
+  const origSpan = last.startMs - orig[first].startMs
+  const shiftedSpan = shifted[shifted.length - 1].startMs - shifted[0].startMs
+  return origSpan > 60_000 && Math.abs(shiftedSpan / origSpan - 1) > 0.002
 }
 
 export class SyncEngine {
@@ -123,6 +148,8 @@ export class SyncEngine {
         env: {
           ...process.env,
           PYTHONIOENCODING: 'utf-8',
+          // ffsubsync's log wraps at 80 columns by default, which can split "score: 123" over two lines
+          COLUMNS: '1000',
           PATH: augmentedPath
         }
       })
@@ -551,17 +578,18 @@ export class SyncEngine {
         }
       } catch {}
 
-      const { leadingBanners, dialogueCues, trailingBanners } = splitEdgeBanners(rawInputCues)
+      const { leadingBanners, dialogueCues: origCues, trailingBanners } = splitEdgeBanners(rawInputCues)
       const hasIsolatedBanners = leadingBanners.length > 0 || trailingBanners.length > 0
-      const origCues = hasIsolatedBanners ? dialogueCues : rawInputCues
-      let splitSubInput = options.sub
       if (hasIsolatedBanners) {
-        const dialogueInPath = join(tempDir, 'dialogue_in.srt')
-        fs.writeFileSync(dialogueInPath, writeSrt(origCues), 'utf-8')
-        splitSubInput = dialogueInPath
         this.onLog(
           `[SPLIT] Isolated ${leadingBanners.length + trailingBanners.length} non-dialogue banner cue(s) during alignment.`
         )
+      }
+      // Align the parsed cues (banners removed, broken timings repaired) rather than the raw file
+      let splitSubInput = options.sub
+      if (origCues.length > 0) {
+        splitSubInput = join(tempDir, 'dialogue_in.srt')
+        fs.writeFileSync(splitSubInput, writeSrt(origCues), 'utf-8')
       }
 
       // Pass 1A: Base global anchor (WebRTC VAD for audio, or direct .srt)
@@ -690,13 +718,15 @@ export class SyncEngine {
       // If Pass 1 dropped leading cues (< 0s), preserve them for Pass 2 cut alignment
       // (directly via origCues when --gss wasn't used, or by restoring cues whose shifted endMs > 200ms).
       const pass1DroppedCues = origCues.length > 0 && pass1Cues.length < origCues.length
-      const usingOrigCuesForPass2 = !usedGss && pass1DroppedCues
+      // Pass 2 runs with --no-fix-framerate, so raw cues must not replace Pass 1 when Pass 1 changed the speed
+      const pass1Scaled = pass1DroppedCues && isSpeedScaled(origCues, pass1Cues)
+      const usingOrigCuesForPass2 = !usedGss && !pass1Scaled && pass1DroppedCues
       let pass2AnchorCues = usingOrigCuesForPass2 ? origCues : pass1Cues
       if (usingOrigCuesForPass2) {
         this.onLog(
           `[SPLIT] Preserving ${origCues.length - pass1Cues.length} leading cue(s) clipped by Pass 1 global shift for Pass 2 cut alignment.`
         )
-      } else if (usedGss && pass1DroppedCues) {
+      } else if ((usedGss || pass1Scaled) && pass1DroppedCues) {
         const droppedCount = origCues.length - pass1Cues.length
         const firstPass1Text = pass1Cues[0]?.text?.trim()
         if (firstPass1Text && origCues[droppedCount]?.text?.trim() === firstPass1Text) {
@@ -742,7 +772,10 @@ export class SyncEngine {
 
       // Pass 2: Piecewise split (--split-penalty 7 --no-fix-framerate) with [#idx] cue tracking
       const taggedInput = tagSrtCuesForSplit(pass2AnchorCues)
-      fs.writeFileSync(pass2In, writeSrt(taggedInput), 'utf-8')
+      // Lyrics/banners have no spoken counterpart and pull cut detection off; the repair step re-places
+      // them from their neighbours' shift, as it does for any cue Pass 2 drops.
+      const alignable = taggedInput.filter((_, i) => !isNonDialogueCue(pass2AnchorCues[i].text))
+      fs.writeFileSync(pass2In, writeSrt(alignable.length >= taggedInput.length * 0.8 ? alignable : taggedInput), 'utf-8')
 
       const pass2UsingNpz = !isRefSub && (pass2RefInput === webrtcNpzPath || pass2RefInput === auditokNpzPath)
       const buildPass2Extra = (maxOffSec: number): string[] => {
@@ -776,18 +809,26 @@ export class SyncEngine {
         return { success: false, score: null }
       }
 
-      // If any significant Act (>= 25 cues) hit the dynamic search ceiling, retry once with ±900s
-      const hitCeiling =
-        dynamicMaxOffsetSec < 900 &&
+      // ffsubsync's split search can re-scale speed despite --no-fix-framerate; that output squeezes dialogue
+      if (
         pass2Res.code === 0 &&
-        pass2Res.splitSegments.some(
-          (seg) => seg.cues >= 25 && Math.abs(seg.offsetSec) >= dynamicMaxOffsetSec - 5
-        )
-      if (hitCeiling) {
-        const retryMaxOffsetSec = 900
-        const pass2RetryOut = join(tempDir, 'pass2_retry_out.srt')
+        fs.existsSync(pass2Out) &&
+        !hasSteadySegmentOffsets(pass2AnchorCues, parseSrt(readSubtitleFile(pass2Out)))
+      ) {
+        this.onLog('[SPLIT] Pass 2 re-scaled subtitle speed — discarding it.')
+        pass2Res = { ...pass2Res, code: -1 }
+      }
+
+      let currentMaxOffsetSec = dynamicMaxOffsetSec
+      let retryMaxOffsetSec: number | null
+      while (
+        !this.cancelled &&
+        pass2Res.code === 0 &&
+        (retryMaxOffsetSec = nextPass2Window(currentMaxOffsetSec, dynamicMaxOffsetSec, pass2Res.splitSegments)) !== null
+      ) {
+        const pass2RetryOut = join(tempDir, `pass2_retry_${retryMaxOffsetSec}_out.srt`)
         this.onLog(
-          `[SPLIT] Scene segment hit ±${dynamicMaxOffsetSec}s search ceiling — retrying with ±${retryMaxOffsetSec}s...`
+          `[SPLIT] Scene segment hit ±${currentMaxOffsetSec}s search ceiling — retrying with ±${retryMaxOffsetSec}s...`
         )
         this.onStatus('Split Sync: Expanding cut search window...')
         const retryRes = await this.runSinglePass(
@@ -800,10 +841,14 @@ export class SyncEngine {
             this.onProgress(scaled, `Split Sync: Expanding cut search (${scaled}%)...`)
           }
         )
-        if (!this.cancelled && retryRes.code === 0 && fs.existsSync(pass2RetryOut) && fs.statSync(pass2RetryOut).size > 0) {
-          pass2Res = retryRes
-          activePass2Out = pass2RetryOut
+        if (this.cancelled || retryRes.code !== 0 || !fs.existsSync(pass2RetryOut) || fs.statSync(pass2RetryOut).size === 0) break
+        if (!hasSteadySegmentOffsets(pass2AnchorCues, parseSrt(readSubtitleFile(pass2RetryOut)))) {
+          this.onLog(`[SPLIT] ±${retryMaxOffsetSec}s search re-scaled subtitle speed — keeping the earlier Pass 2 result.`)
+          break
         }
+        pass2Res = retryRes
+        activePass2Out = pass2RetryOut
+        currentMaxOffsetSec = retryMaxOffsetSec
       }
 
       if (this.cancelled) {
@@ -830,9 +875,7 @@ export class SyncEngine {
             )
           }
 
-          const finalOutCues = hasIsolatedBanners
-            ? reattachEdgeBanners(finalDialogue, origCues, leadingBanners, trailingBanners)
-            : finalDialogue
+          const finalOutCues = reattachEdgeBanners(finalDialogue, origCues, leadingBanners, trailingBanners)
           fs.writeFileSync(options.out, writeSrt(finalOutCues), 'utf-8')
           sanitizeOutputSrt(options.out)
           this.onProgress(100, 'Split sync complete!')
@@ -842,12 +885,7 @@ export class SyncEngine {
 
       // Safe fallback to Pass 1 if Pass 2 failed or returned empty
       this.onLog('[SPLIT] Pass 2 produced no cuts — using Pass 1 global alignment.')
-      if (hasIsolatedBanners) {
-        const finalOutCues = reattachEdgeBanners(pass1Cues, origCues, leadingBanners, trailingBanners)
-        fs.writeFileSync(options.out, writeSrt(finalOutCues), 'utf-8')
-      } else {
-        fs.copyFileSync(pass1Out, options.out)
-      }
+      fs.writeFileSync(options.out, writeSrt(reattachEdgeBanners(pass1Cues, origCues, leadingBanners, trailingBanners)), 'utf-8')
       sanitizeOutputSrt(options.out)
       this.onProgress(100, 'Split sync complete!')
       return { success: true, score: bestScore > -Infinity ? bestScore : null }

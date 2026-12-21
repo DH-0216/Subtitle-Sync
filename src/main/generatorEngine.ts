@@ -148,6 +148,7 @@ async function translateCuesViaAi(
     } catch {}
   }
   const pending = cues.filter((c) => typeof done[c.index] !== 'string')
+  const sourceText = new Map(cues.map((c) => [c.index, c.text]))
   if (pending.length < cues.length) {
     onLog(`[AI TRANSLATION] Resuming earlier unfinished run: ${cues.length - pending.length}/${cues.length} cue(s) already translated.`)
   }
@@ -157,7 +158,8 @@ async function translateCuesViaAi(
         ...opts,
         onBatchComplete: (batch: any[]) => {
           if (!cachePath) return
-          for (const c of batch) done[c.index] = c.text
+          // A line the model skipped comes back unchanged: leave it out so a resumed run sends it again
+          for (const c of batch) if (c.text !== sourceText.get(c.index)) done[c.index] = c.text
           try {
             fs.writeFileSync(cachePath, JSON.stringify(done), 'utf-8')
           } catch {}
