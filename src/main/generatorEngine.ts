@@ -6,7 +6,7 @@ import { findBinary, killProcessTree } from './media'
 import { parseSrt, writeSrt, removeHallucinationLoops, getUniqueFilePath, cleanSdhFromCues, readSubtitleFile, assToSrtText } from './srtTools'
 import { cleanPathString } from '@shared/fileSanitizer'
 import { AiProviderId, GeminiThinkingLevel } from '@shared/aiModels'
-import { DEFAULT_AI_PROMPT, getLanguageConfig } from '@shared/translationPrompts'
+import { TRANSLATION_LANGUAGES, needsAiTranslation } from '@shared/translationPrompts'
 import {
   getWhisperModelPath,
   getWhisperBinary
@@ -21,12 +21,6 @@ import {
   extractAudioWithFfmpeg,
   runWhisperTranscription
 } from './services/whisperRunner'
-
-export * from './services/whisperModelManager'
-export * from './services/geminiTranslator'
-export * from './services/openaiTranslator'
-export * from './services/whisperRunner'
-export { DEFAULT_AI_PROMPT } from '@shared/translationPrompts'
 
 export interface GenerateParams {
   video?: string
@@ -57,16 +51,14 @@ let activeTranslateAbortController: AbortController | null = null
 let pendingGeneratorReject: ((err: Error) => void) | null = null
 const activeCreatedFiles = new Set<string>()
 
+function removeFile(filePath: string): void {
+  try {
+    if (fs.existsSync(filePath)) fs.unlinkSync(filePath)
+  } catch {}
+}
+
 export function cleanupActiveGenerationFiles(): void {
-  for (const filePath of activeCreatedFiles) {
-    try {
-      if (fs.existsSync(filePath)) {
-        fs.unlinkSync(filePath)
-      }
-    } catch {
-      // ignore
-    }
-  }
+  for (const filePath of activeCreatedFiles) removeFile(filePath)
   activeCreatedFiles.clear()
 }
 
@@ -89,6 +81,19 @@ const AI_TRANSLATION_HANDLERS = {
       targetLang: targetLang || 'si',
       onBatchComplete: opts?.onBatchComplete
     })
+}
+
+const toVtt = (srt: string): string => `WEBVTT\n\n${srt.replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2')}`
+
+/** Saves the intermediate English (bridge) subtitle next to the video in the chosen format. */
+function saveBridgeSubtitle(generatedSrt: string, video: string, format: 'srt' | 'vtt'): string {
+  const outPath = getUniqueFilePath(video.replace(/\.[^/.]+$/, `.english.generated.${format}`))
+  if (format === 'vtt') {
+    fs.writeFileSync(outPath, toVtt(fs.readFileSync(generatedSrt, 'utf-8')), 'utf-8')
+  } else {
+    fs.copyFileSync(generatedSrt, outPath)
+  }
+  return outPath
 }
 
 const TRANSLATION_CACHE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
@@ -220,100 +225,88 @@ export async function executeSubtitleGeneration(
     }
 
     const targetBase = video ? video.replace(/\.[^/.]+$/, '') : sourceSubPath.replace(/\.[^/.]+$/, '')
+    const isTempExtracted = Boolean(
+      deleteSourceAfter || sourceSubPath.includes('temp_extract_') || sourceSubPath.startsWith(app.getPath('temp'))
+    )
+    // Deletes a temp-extracted source; with saveBridgeFile it is kept next to the video first (not after a cancel)
+    const releaseTempSource = (): string | undefined => {
+      if (!isTempExtracted || !fs.existsSync(sourceSubPath)) return undefined
+      let saved: string | undefined
+      if (saveBridgeFile && video && !isTranslationCancelled) {
+        try {
+          saved = getUniqueFilePath(`${targetBase}.extracted${sourceSubPath.endsWith('.vtt') ? '.vtt' : '.srt'}`)
+          fs.copyFileSync(sourceSubPath, saved)
+          onEvent({ type: 'log', message: `[SUBTITLE] Saved extracted source subtitle: ${saved}` })
+        } catch {
+          saved = undefined
+        }
+      }
+      try {
+        fs.unlinkSync(sourceSubPath)
+      } catch {}
+      activeCreatedFiles.delete(sourceSubPath)
+      return saved
+    }
 
     try {
+      const langConfig = TRANSLATION_LANGUAGES.find((l) => l.code === language)
+      if (!langConfig) {
+        throw new Error(
+          `Target language '${language}' is not supported for AI translation. Supported languages: ${TRANSLATION_LANGUAGES.map((l) => l.name).join(', ')}.`
+        )
+      }
+      const langName = langConfig.name
+      if (!aiApiKey) {
+        throw new Error(`AI API Key required for ${langName} translation. Please configure your API Key in Settings.`)
+      }
+
       onEvent({ type: 'status', message: 'Reading subtitle file...' })
       onEvent({ type: 'progress', percent: 10, message: 'Reading subtitle cues...' })
       onEvent({ type: 'log', message: `[SUBTITLE] Translating existing subtitle file: ${sourceSubPath}` })
 
-      const rawSrt = assToSrtText(readSubtitleFile(sourceSubPath))
-      const cues = parseSrt(rawSrt)
-      if (!cues || cues.length === 0) {
+      const cues = parseSrt(assToSrtText(readSubtitleFile(sourceSubPath)))
+      if (cues.length === 0) {
         throw new Error('No valid subtitle cues found in the chosen subtitle file.')
       }
 
       onEvent({ type: 'log', message: `[SUBTITLE] Loaded ${cues.length} cues from ${sourceSubPath}` })
 
-      let processedCues = cleanSdhFromCues(removeHallucinationLoops(cues))
-      let finalSrtPath = sourceSubPath
+      onEvent({ type: 'status', message: `Translating subtitles into ${langName} via AI...` })
+      onEvent({ type: 'progress', percent: 20, message: `Translating dialogue into ${langName}...` })
 
-      const supportedAiLanguages = ['si', 'en', 'ta', 'hi', 'es']
-      if (supportedAiLanguages.includes(language)) {
-        const langConfig = getLanguageConfig(language)
-        const langName = langConfig?.name || language.toUpperCase()
-
-        if (!aiApiKey) {
-          throw new Error(`AI API Key required for ${langName} translation. Please configure your API Key in Settings.`)
+      // Human-made subtitles: no Whisper loop filter here, it would drop real repeated lines ("Yes." ... "Yes.")
+      const translatedCues = await translateCuesViaAi(
+        cleanSdhFromCues(cues),
+        aiProvider || 'gemini',
+        aiApiKey,
+        aiModel,
+        customPrompt,
+        (msg) => onEvent({ type: 'log', message: msg }),
+        (batchIdx, totalBatches) => {
+          const translatePct = Math.min(95, Math.round(20 + (batchIdx / totalBatches) * 75))
+          onEvent({
+            type: 'progress',
+            percent: translatePct,
+            message: `Translating to ${langName} (${batchIdx}/${totalBatches})...`
+          })
+        },
+        language,
+        {
+          isCancelled: () => isTranslationCancelled,
+          abortSignal: activeTranslateAbortController?.signal,
+          thinkingLevel: params.aiThinkingLevel
         }
-
-        onEvent({ type: 'status', message: `Translating subtitles into ${langName} via AI...` })
-        onEvent({ type: 'progress', percent: 20, message: `Translating dialogue into ${langName}...` })
-
-        const translatedCues = await translateCuesViaAi(
-          processedCues,
-          aiProvider || 'gemini',
-          aiApiKey,
-          aiModel,
-          customPrompt,
-          (msg) => onEvent({ type: 'log', message: msg }),
-          (batchIdx, totalBatches) => {
-            const translatePct = Math.min(95, Math.round(20 + (batchIdx / totalBatches) * 75))
-            onEvent({
-              type: 'progress',
-              percent: translatePct,
-              message: `Translating to ${langName} (${batchIdx}/${totalBatches})...`
-            })
-          },
-          language,
-          {
-            isCancelled: () => isTranslationCancelled,
-            abortSignal: activeTranslateAbortController?.signal,
-            thinkingLevel: params.aiThinkingLevel
-          }
-        )
-
-        if (isTranslationCancelled) {
-          throw new Error('Subtitle translation cancelled by user.')
-        }
-
-        processedCues = cleanSdhFromCues(removeHallucinationLoops(translatedCues))
-        const langSlug = langConfig?.name?.toLowerCase() || language
-        finalSrtPath = `${targetBase}.${langSlug}.translated.srt`
-      } else {
-        throw new Error(`Target language '${language}' is not supported for AI translation. Supported languages: Sinhala, English, Tamil, Hindi, Spanish.`)
-      }
-
-      finalSrtPath = getUniqueFilePath(finalSrtPath)
-      const finalContent = writeSrt(processedCues)
-      let finalOutputPath = finalSrtPath
-
-      if (format === 'vtt') {
-        const vttContent = `WEBVTT\n\n${finalContent.replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2')}`
-        finalOutputPath = getUniqueFilePath(finalSrtPath.replace(/\.srt$/, '.vtt'))
-        fs.writeFileSync(finalOutputPath, vttContent, 'utf-8')
-      } else {
-        fs.writeFileSync(finalOutputPath, finalContent, 'utf-8')
-      }
-
-      let savedSourcePath: string | undefined
-      const isTempExtracted = Boolean(
-        deleteSourceAfter ||
-        (sourceSubPath && (sourceSubPath.includes('temp_extract_') || sourceSubPath.startsWith(app.getPath('temp'))))
       )
-      if (isTempExtracted && fs.existsSync(sourceSubPath)) {
-        if (saveBridgeFile && video) {
-          try {
-            const ext = sourceSubPath.endsWith('.vtt') ? '.vtt' : '.srt'
-            savedSourcePath = getUniqueFilePath(`${targetBase}.extracted${ext}`)
-            fs.copyFileSync(sourceSubPath, savedSourcePath)
-            onEvent({ type: 'log', message: `[SUBTITLE] Saved extracted source subtitle: ${savedSourcePath}` })
-          } catch {}
-        }
-        try {
-          fs.unlinkSync(sourceSubPath)
-        } catch {}
-        activeCreatedFiles.delete(sourceSubPath)
+
+      if (isTranslationCancelled) {
+        throw new Error('Subtitle translation cancelled by user.')
       }
+
+      const finalContent = writeSrt(cleanSdhFromCues(translatedCues))
+      const finalOutputPath = getUniqueFilePath(`${targetBase}.${langName.toLowerCase()}.translated.${format === 'vtt' ? 'vtt' : 'srt'}`)
+      fs.writeFileSync(finalOutputPath, format === 'vtt' ? toVtt(finalContent) : finalContent, 'utf-8')
+
+      const savedSourcePath = releaseTempSource()
 
       onEvent({ type: 'progress', percent: 100, message: 'Subtitle translation complete!' })
       onEvent({ type: 'status', message: 'Subtitle translation complete!' })
@@ -321,24 +314,7 @@ export async function executeSubtitleGeneration(
 
       return { success: true, output: finalOutputPath, bridgeOutput: savedSourcePath }
     } catch (err: any) {
-      const isTempExtracted = Boolean(
-        deleteSourceAfter ||
-        (sourceSubPath && (sourceSubPath.includes('temp_extract_') || sourceSubPath.startsWith(app.getPath('temp'))))
-      )
-      if (isTempExtracted && fs.existsSync(sourceSubPath)) {
-        if (saveBridgeFile && video && !isTranslationCancelled) {
-          try {
-            const ext = sourceSubPath.endsWith('.vtt') ? '.vtt' : '.srt'
-            const savedSourcePath = getUniqueFilePath(`${targetBase}.extracted${ext}`)
-            fs.copyFileSync(sourceSubPath, savedSourcePath)
-            onEvent({ type: 'log', message: `[SUBTITLE] Preserved extracted source subtitle: ${savedSourcePath}` })
-          } catch {}
-        }
-        try {
-          fs.unlinkSync(sourceSubPath)
-        } catch {}
-        activeCreatedFiles.delete(sourceSubPath)
-      }
+      releaseTempSource()
       throw err
     }
   }
@@ -363,6 +339,7 @@ export async function executeSubtitleGeneration(
 
   const tempWav = join(app.getPath('temp'), `whisper_audio_${Date.now()}.wav`)
   activeCreatedFiles.add(tempWav)
+  let bridgeTempSrt: string | null = null
 
   try {
     // Step 1: Extract 16kHz audio
@@ -390,16 +367,15 @@ export async function executeSubtitleGeneration(
     onEvent({ type: 'status', message: 'Running Whisper AI transcription...' })
     onEvent({ type: 'progress', percent: 10, message: 'Starting Whisper AI transcription...' })
 
-    const videoAiLanguages = ['si', 'ta', 'hi', 'es']
-    const isBridgeTranslation = videoAiLanguages.includes(language)
-    const langConfig = getLanguageConfig(language)
-    const langSlug = langConfig?.name?.toLowerCase() || (language === 'en' ? 'english' : 'original')
+    const isBridgeTranslation = needsAiTranslation(language)
+    const langName = TRANSLATION_LANGUAGES.find((l) => l.code === language)?.name ?? (language === 'en' ? 'English' : 'Original')
     const outBase = isBridgeTranslation
       ? join(app.getPath('temp'), `whisper_bridge_${Date.now()}`)
-      : getUniqueFilePath(video.replace(/\.[^/.]+$/, `.${langSlug}.generated.srt`)).replace(/\.srt$/, '')
+      : getUniqueFilePath(video.replace(/\.[^/.]+$/, `.${langName.toLowerCase()}.generated.srt`)).replace(/\.srt$/, '')
 
     const generatedSrt = `${outBase}.srt`
     activeCreatedFiles.add(generatedSrt)
+    if (isBridgeTranslation) bridgeTempSrt = generatedSrt
 
     // Step 2: Run Whisper transcription
     await runWhisperTranscription({
@@ -433,9 +409,7 @@ export async function executeSubtitleGeneration(
     // Step 3: Handle AI Translation for non-English target languages
     let finalSrtPath = generatedSrt
     let savedBridgePath: string | undefined
-    if (videoAiLanguages.includes(language)) {
-      const langName = langConfig?.name || language.toUpperCase()
-
+    if (isBridgeTranslation) {
       if (!aiApiKey) {
         throw new Error(`AI API Key required for ${langName} translation. Please set it in Settings.`)
       }
@@ -443,11 +417,9 @@ export async function executeSubtitleGeneration(
       onEvent({ type: 'status', message: `Translating subtitles into ${langName}...` })
       onEvent({ type: 'progress', percent: 75, message: `Translating into ${langName}...` })
 
-      const srtContent = fs.readFileSync(generatedSrt, 'utf-8')
-      const parsedCues = removeHallucinationLoops(parseSrt(srtContent))
-      const initialCuesCount = parsedCues.length
+      const parsedCues = removeHallucinationLoops(parseSrt(fs.readFileSync(generatedSrt, 'utf-8')))
       const rawCues = cleanSdhFromCues(parsedCues)
-      const sdhCleanedCount = initialCuesCount - rawCues.length
+      const sdhCleanedCount = parsedCues.length - rawCues.length
       if (sdhCleanedCount > 0) {
         onEvent({
           type: 'log',
@@ -483,28 +455,14 @@ export async function executeSubtitleGeneration(
           throw new Error('Subtitle generation cancelled by user.')
         }
 
-        const finalCues = cleanSdhFromCues(removeHallucinationLoops(translatedCues))
-        const finalSrt = writeSrt(finalCues)
-        const langSlug = langConfig?.name?.toLowerCase() || language
-        finalSrtPath = getUniqueFilePath(video.replace(/\.[^/.]+$/, `.${langSlug}.generated.srt`))
-        fs.writeFileSync(finalSrtPath, finalSrt, 'utf-8')
+        finalSrtPath = getUniqueFilePath(video.replace(/\.[^/.]+$/, `.${langName.toLowerCase()}.generated.srt`))
+        fs.writeFileSync(finalSrtPath, writeSrt(cleanSdhFromCues(removeHallucinationLoops(translatedCues))), 'utf-8')
         onEvent({ type: 'log', message: `[AI TRANSLATION] Translated subtitle saved: ${finalSrtPath}` })
 
-        if (saveBridgeFile && fs.existsSync(generatedSrt)) {
+        if (saveBridgeFile) {
           try {
-            if (format === 'vtt') {
-              const bridgeSrtContent = fs.readFileSync(generatedSrt, 'utf-8')
-              const bridgeVttContent = `WEBVTT\n\n${bridgeSrtContent.replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2')}`
-              savedBridgePath = getUniqueFilePath(video.replace(/\.[^/.]+$/, '.english.generated.vtt'))
-              fs.writeFileSync(savedBridgePath, bridgeVttContent, 'utf-8')
-            } else {
-              savedBridgePath = getUniqueFilePath(video.replace(/\.[^/.]+$/, '.english.generated.srt'))
-              fs.copyFileSync(generatedSrt, savedBridgePath)
-            }
-            onEvent({
-              type: 'log',
-              message: `[AI TRANSLATION] Intermediate bridge subtitle (English) saved: ${savedBridgePath}`
-            })
+            savedBridgePath = saveBridgeSubtitle(generatedSrt, video, format)
+            onEvent({ type: 'log', message: `[AI TRANSLATION] Intermediate bridge subtitle (English) saved: ${savedBridgePath}` })
           } catch (bridgeErr: any) {
             onEvent({
               type: 'log',
@@ -512,40 +470,18 @@ export async function executeSubtitleGeneration(
             })
           }
         }
-
-        if (fs.existsSync(generatedSrt)) {
-          try {
-            fs.unlinkSync(generatedSrt)
-          } catch {}
-        }
-        activeCreatedFiles.delete(generatedSrt)
       } catch (err: any) {
-        if (saveBridgeFile && !isGenerationCancelled && fs.existsSync(generatedSrt)) {
-          try {
-            let bridgeEmergencyPath: string
-            if (format === 'vtt') {
-              const bridgeSrtContent = fs.readFileSync(generatedSrt, 'utf-8')
-              const bridgeVttContent = `WEBVTT\n\n${bridgeSrtContent.replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2')}`
-              bridgeEmergencyPath = getUniqueFilePath(video.replace(/\.[^/.]+$/, '.english.generated.vtt'))
-              fs.writeFileSync(bridgeEmergencyPath, bridgeVttContent, 'utf-8')
-            } else {
-              bridgeEmergencyPath = getUniqueFilePath(video.replace(/\.[^/.]+$/, '.english.generated.srt'))
-              fs.copyFileSync(generatedSrt, bridgeEmergencyPath)
-            }
-            onEvent({
-              type: 'log',
-              message: `[AI TRANSLATION] Intermediate bridge subtitle preserved: ${bridgeEmergencyPath}`
-            })
-          } catch {}
-        }
-        if (fs.existsSync(generatedSrt)) {
-          try {
-            fs.unlinkSync(generatedSrt)
-          } catch {}
-        }
-        activeCreatedFiles.delete(generatedSrt)
         if (isGenerationCancelled) throw err
+        if (saveBridgeFile) {
+          try {
+            const preserved = saveBridgeSubtitle(generatedSrt, video, format)
+            onEvent({ type: 'log', message: `[AI TRANSLATION] Intermediate bridge subtitle preserved: ${preserved}` })
+          } catch {}
+        }
         throw new Error(`AI Translation issue: ${err.message}`)
+      } finally {
+        removeFile(generatedSrt)
+        activeCreatedFiles.delete(generatedSrt)
       }
     }
 
@@ -553,10 +489,8 @@ export async function executeSubtitleGeneration(
     let finalOutputPath = finalSrtPath
     if (format === 'vtt') {
       if (isGenerationCancelled) throw new Error('Subtitle generation cancelled by user.')
-      const srtContent = fs.readFileSync(finalSrtPath, 'utf-8')
-      const vttContent = `WEBVTT\n\n${srtContent.replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2')}`
       finalOutputPath = getUniqueFilePath(finalSrtPath.replace(/\.srt$/, '.vtt'))
-      fs.writeFileSync(finalOutputPath, vttContent, 'utf-8')
+      fs.writeFileSync(finalOutputPath, toVtt(fs.readFileSync(finalSrtPath, 'utf-8')), 'utf-8')
     }
 
     activeCreatedFiles.clear()
@@ -571,6 +505,14 @@ export async function executeSubtitleGeneration(
   } catch (err: any) {
     if (isGenerationCancelled) {
       cleanupActiveGenerationFiles()
+    } else {
+      // Failed run: drop our temp files (the audio WAV is ~115 MB per hour of video)
+      removeFile(tempWav)
+      activeCreatedFiles.delete(tempWav)
+      if (bridgeTempSrt) {
+        removeFile(bridgeTempSrt)
+        activeCreatedFiles.delete(bridgeTempSrt)
+      }
     }
     throw err
   }

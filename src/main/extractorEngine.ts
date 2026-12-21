@@ -130,6 +130,16 @@ export async function extractSingleSubtitleTrack(
   params: ExtractSingleParams,
   onLog?: (line: string) => void
 ): Promise<ExtractSingleResult> {
+  // Each new request starts fresh; only a cancel during this request may stop it
+  isExtractionCancelled = false
+  return extractTrack(params, onLog)
+}
+
+/** One track; leaves the cancel flag alone so a multi-track run can be stopped between tracks. */
+async function extractTrack(
+  params: ExtractSingleParams,
+  onLog?: (line: string) => void
+): Promise<ExtractSingleResult> {
   const videoPath = cleanPathString(params.videoPath)
   const outputDir = cleanPathString(params.outputDir)
   const outputPath = cleanPathString(params.outputPath)
@@ -332,7 +342,7 @@ export async function extractMultipleSubtitleTracks(
       currentTrack: trackLabel
     })
 
-    const res = await extractSingleSubtitleTrack(
+    const res = await extractTrack(
       {
         videoPath,
         track,

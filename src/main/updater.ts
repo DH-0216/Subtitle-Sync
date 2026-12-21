@@ -430,14 +430,27 @@ function executeDirectDownload(
         },
         (res) => {
           if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+            res.resume()
             executeRequest(res.headers.location, redirectCount + 1)
             return
           }
 
           if (res.statusCode !== 200) {
+            res.resume()
             reject(new Error(`Failed to download update installer (HTTP ${res.statusCode})`))
             return
           }
+
+          // A dropped connection must fail the download, not leave it waiting forever
+          const failDownload = (err: Error) => {
+            activeFileStream?.destroy()
+            try {
+              if (fs.existsSync(partFile)) fs.unlinkSync(partFile)
+            } catch {}
+            reject(isDownloadCancelled ? new Error('Download cancelled by user.') : err)
+          }
+          res.on('error', failDownload)
+          res.on('aborted', () => failDownload(new Error('Update download was interrupted. Please try again.')))
 
           totalBytes = parseInt(res.headers['content-length'] || '0', 10)
           activeFileStream = fs.createWriteStream(partFile)
@@ -554,6 +567,7 @@ function executeDirectDownload(
       )
 
       activeRequest = req
+      req.setTimeout(30_000, () => req.destroy(new Error('Update download timed out (no data for 30s).')))
 
       req.on('error', (err) => {
         if (isDownloadCancelled) {
@@ -606,7 +620,13 @@ export function downloadAndInstallUpdate(
       })
 
       const handleFallback = (err?: any) => {
-        if (fallbackTriggered || isDownloadCancelled) return
+        if (fallbackTriggered) return
+        if (isDownloadCancelled) {
+          fallbackTriggered = true
+          registerPermanentErrorHandler()
+          resolve({ success: false, error: 'Cancelled' })
+          return
+        }
         fallbackTriggered = true
         registerPermanentErrorHandler()
         console.warn('[UPDATER] Differential update not available or failed, falling back to full download:', err?.message || err)
@@ -626,9 +646,12 @@ export function downloadAndInstallUpdate(
         } as any)
 
         autoUpdater.checkForUpdates()
-          .then(() => {
-            if (isDownloadCancelled) return
-            return autoUpdater.downloadUpdate(activeCancellationToken)
+          .then(async () => {
+            if (isDownloadCancelled) {
+              handleFallback()
+              return
+            }
+            await autoUpdater.downloadUpdate(activeCancellationToken)
           })
           .catch(handleFallback)
       } catch (e) {

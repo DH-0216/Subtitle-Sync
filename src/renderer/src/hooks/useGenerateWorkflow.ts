@@ -8,7 +8,7 @@ import {
 } from '@shared/fileSanitizer'
 import { formatUserFriendlyError } from '@shared/errorUtils'
 import { AiProviderId } from '@shared/aiModels'
-import { resolveEffectiveAiPrompt } from '@shared/translationPrompts'
+import { resolveEffectiveAiPrompt, needsAiTranslation } from '@shared/translationPrompts'
 import { GenerateConfig } from '../components/Step2Generate'
 import { AudioTrack } from '../components/Step1Video'
 import { useMediaStore, useLogStore, useSettingsStore, useUIStore, useWhisperStore } from '../store'
@@ -154,7 +154,7 @@ export function useGenerateWorkflow(options: UseGenerateWorkflowOptions = {}) {
       }
     }
 
-    if (isSubtitleSource || ['si', 'ta', 'hi', 'es'].includes(effectiveConfig.language)) {
+    if (isSubtitleSource || needsAiTranslation(effectiveConfig.language)) {
       if (!aiApiKey.trim()) {
         toast.error('Please enter your AI API Key in Settings to translate subtitles!', {
           duration: 5000,

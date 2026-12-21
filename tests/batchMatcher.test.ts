@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { extractEpisodeInfo, matchVideosWithSubtitles, naturalSortPaths } from '../src/renderer/src/utils/batchMatcher'
+import { extractEpisodeInfo, matchVideosWithSubtitles, naturalSortPaths, pickTextTrack } from '../src/renderer/src/utils/batchMatcher'
 
 describe('extractEpisodeInfo', () => {
   it('reads S01E04 and 1x04 styles', () => {
@@ -21,5 +21,18 @@ describe('matchVideosWithSubtitles', () => {
     const pairs = matchVideosWithSubtitles(videos, subs)
     expect(pairs.find((p) => p.videoPath === videos[0])?.subPath).toBe(subs[1])
     expect(pairs.find((p) => p.videoPath === videos[1])?.subPath).toBe(subs[0])
+  })
+})
+
+describe('pickTextTrack', () => {
+  const tracks = [
+    { index: 0, language: 'eng', title: '' },
+    { index: 1, language: 'spa', title: 'Spanish SDH', isDefault: true }
+  ]
+  it('prefers the asked language, then the default, then the first track', () => {
+    expect(pickTextTrack(tracks, 'eng')?.index).toBe(0)
+    expect(pickTextTrack(tracks, 'sdh')?.index).toBe(1)
+    expect(pickTextTrack(tracks, 'auto')?.index).toBe(1)
+    expect(pickTextTrack([tracks[0]], 'fre')?.index).toBe(0)
   })
 })

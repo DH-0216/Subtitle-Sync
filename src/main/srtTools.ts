@@ -222,7 +222,9 @@ export function cleanSdhFromCues(cues: SrtCue[]): SrtCue[] {
 
   const cleanedCues: SrtCue[] = []
   // Matches parenthesized sound effects & technical directions across all SDH / CC formats
-  const PAREN_SOUND_REGEX = /\((?:[^)]*?(?:music|song|theme|melody|plays?|playing|sing(?:s|ing)?|sighs?|screams?|screaming|laughs?|laughter|chuckles?|groans?|groaning|crying|sobs?|sobbing|applause|cheer(?:s|ing)?|gasp(?:s|ing)?|snickers?|snorts?|cough(?:s|ing)?|whimpers?|shouts?|whispers?|whispering|panting|gulps?|growls?|grunts?|roars?|barking|engine(?:\s+\w+)?|sirens?|door(?:\s+\w+)?|gunshots?|gunfire|explosion|footsteps?|alarm(?:\s+\w+)?|phone(?:\s+\w+)?|buzzing|ringing|static|bell(?:\s+\w+)?|thunder|rain|wind|creak(?:s|ing)?|thud|clatter|rattle|screech(?:es|ing)?|chimes?|whistle|beep(?:s|ing)?|indistinct(?:\s+\w+)?|inaudible|muffled|speaking\s+\w+|speaks\s+\w+|on\s+radio|over\s+radio|over\s+phone|voiceover|v\.o\.|o\.s\.)[^)]*|[A-Z\s,.'!?-]{3,})\)/gi
+  const PAREN_SOUND_REGEX = /\((?:[^)]*?(?:music|song|theme|melody|plays?|playing|sing(?:s|ing)?|sighs?|screams?|screaming|laughs?|laughter|chuckles?|groans?|groaning|crying|sobs?|sobbing|applause|cheer(?:s|ing)?|gasp(?:s|ing)?|snickers?|snorts?|cough(?:s|ing)?|whimpers?|shouts?|whispers?|whispering|panting|gulps?|growls?|grunts?|roars?|barking|engine(?:\s+\w+)?|sirens?|door(?:\s+\w+)?|gunshots?|gunfire|explosion|footsteps?|alarm(?:\s+\w+)?|phone(?:\s+\w+)?|buzzing|ringing|static|bell(?:\s+\w+)?|thunder|rain|wind|creak(?:s|ing)?|thud|clatter|rattle|screech(?:es|ing)?|chimes?|whistle|beep(?:s|ing)?|indistinct(?:\s+\w+)?|inaudible|muffled|speaking\s+\w+|speaks\s+\w+|on\s+radio|over\s+radio|over\s+phone|voiceover|v\.o\.|o\.s\.)[^)]*)\)/gi
+  // Speaker labels like (JOHN) or (MAN ON TV): case-sensitive, or every bracketed line would match
+  const PAREN_CAPS_REGEX = /\([A-Z\s,.'!?-]{3,}\)/g
 
   for (const cue of cues) {
     let text = cue.text
@@ -234,10 +236,10 @@ export function cleanSdhFromCues(cues: SrtCue[]): SrtCue[] {
     text = text.replace(/\{[^}]*\}/g, '')
 
     // 3. Remove parenthesized sound descriptions and technical directions
-    text = text.replace(PAREN_SOUND_REGEX, '')
+    text = text.replace(PAREN_SOUND_REGEX, '').replace(PAREN_CAPS_REGEX, '')
 
     // 4. Remove music note symbols
-    text = text.replace(/[♪♫#♩♬]/g, '')
+    text = text.replace(/[♪♫♩♬]/g, '')
 
     // 5. Clean residual HTML styling tags (<font>, <i>, <b>, <u>)
     text = text.replace(/<\/?[a-z0-9]+[^>]*>/gi, '')
@@ -250,8 +252,8 @@ export function cleanSdhFromCues(cues: SrtCue[]): SrtCue[] {
 
     const cleanedText = lines.join('\n').trim()
 
-    // 7. Check if any actual spoken dialogue characters remain (English, Sinhala, numbers)
-    const hasSpokenContent = /[a-zA-Z\u0D80-\u0DFF0-9]/.test(cleanedText)
+    // 7. Check if any actual spoken dialogue characters remain (letters or digits of any script)
+    const hasSpokenContent = /[\p{L}\p{N}]/u.test(cleanedText)
 
     if (hasSpokenContent && cleanedText.length > 0) {
       cleanedCues.push({

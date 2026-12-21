@@ -3,6 +3,7 @@ import * as os from 'os'
 import { dirname } from 'path'
 import { spawn } from 'child_process'
 import { parseSrt, writeSrt, removeHallucinationLoops } from '../srtTools'
+import { needsAiTranslation } from '@shared/translationPrompts'
 
 function formatTime(totalSeconds: number): string {
   const m = Math.floor(totalSeconds / 60)
@@ -151,7 +152,7 @@ export async function runWhisperTranscription(options: {
     } else if (language === 'original') {
       const resolvedLang = mapTrackLangToWhisper(trackLanguage)
       whisperArgs.push('-l', resolvedLang)
-    } else if (['si', 'ta', 'hi', 'es'].includes(language)) {
+    } else if (needsAiTranslation(language)) {
       whisperArgs.push('-tr')
     } else {
       whisperArgs.push('-l', 'auto')
@@ -180,7 +181,7 @@ export async function runWhisperTranscription(options: {
     })
     onProcessStart(proc)
 
-    const isAiTranslationRequired = ['si', 'ta', 'hi', 'es'].includes(language)
+    const isAiTranslationRequired = needsAiTranslation(language)
     const whisperRange = isAiTranslationRequired ? 65 : 85
     let lastReportedPercent = 10
     let lastSpokenText = ''

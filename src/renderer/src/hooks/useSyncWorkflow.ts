@@ -5,8 +5,7 @@ import {
   isVideoFile,
   isSubtitleFile,
   getUnsupportedFileMessage,
-  getFileName,
-  buildSyncedSubtitlePath
+  getFileName
 } from '@shared/fileSanitizer'
 import { SubtitleItem } from '../components/Step2Subtitles'
 import { SyncMode, SyncReferenceType } from '../components/Step3Sync'
@@ -262,14 +261,11 @@ export function useSyncWorkflow(options: UseSyncWorkflowOptions = {}) {
       if (syncCancelledRef.current) break
       currentSubIndexRef.current = i
       const sub = subtitles[i]
-      const outPath = buildSyncedSubtitlePath(sub.path, syncMode, false, referenceType)
-
       addLog(`[SYNC] (${i + 1}/${subtitles.length}) Processing: ${sub.name}`)
 
       const res = await window.api.engine.startSync({
         video: videoPath,
         sub: sub.path,
-        out: outPath,
         mode: syncMode,
         trackIndex: selectedTrack,
         referenceType,
@@ -281,15 +277,17 @@ export function useSyncWorkflow(options: UseSyncWorkflowOptions = {}) {
         syncCancelledRef.current = true
         break
       }
-      if (res?.success) {
+      if (res?.success && res.out) {
         successCount++
-        const savedOut = res?.out || outPath
+        const savedOut = res.out
         setLastOutputFile(savedOut)
         const folder = savedOut.substring(
           0,
           Math.max(savedOut.lastIndexOf('/'), savedOut.lastIndexOf('\\'))
         )
         setLastOutputDir(folder)
+      } else if (res?.error) {
+        addLog(`[ERROR] ${res.error}`)
       }
     }
 

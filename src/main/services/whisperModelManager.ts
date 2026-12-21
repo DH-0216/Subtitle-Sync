@@ -356,24 +356,40 @@ export function downloadWhisperModel(
     let lastTime = Date.now()
     let lastBytes = 0
     let currentSpeed = ''
+    let settled = false
+    // A dropped or stalled connection must end the download, never leave it waiting forever
+    const fail = (err: Error) => {
+      if (settled) return
+      settled = true
+      fileStream?.destroy()
+      try {
+        if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath)
+      } catch {}
+      reject(err)
+    }
 
     const executeRequest = (currentUrl: string, redirectCount = 0) => {
       if (redirectCount > 5) {
-        reject(new Error('Too many redirects while downloading model.'))
+        fail(new Error('Too many redirects while downloading model.'))
         return
       }
 
       const client = currentUrl.startsWith('https') ? https : http
       const req = client.get(currentUrl, (res) => {
         if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+          res.resume()
           executeRequest(res.headers.location, redirectCount + 1)
           return
         }
 
         if (res.statusCode !== 200) {
-          reject(new Error(`Failed to download model (HTTP ${res.statusCode})`))
+          res.resume()
+          fail(new Error(`Failed to download model (HTTP ${res.statusCode})`))
           return
         }
+
+        res.on('error', (err) => fail(err))
+        res.on('aborted', () => fail(new Error('Model download was interrupted. Please try again.')))
 
         totalBytes = parseInt(res.headers['content-length'] || '0', 10)
         fileStream = fs.createWriteStream(tempPath)
@@ -400,33 +416,36 @@ export function downloadWhisperModel(
 
         fileStream.on('finish', () => {
           fileStream?.close(() => {
-            if (fs.existsSync(targetPath)) {
-              fs.unlinkSync(targetPath)
+            if (settled) return
+            if (totalBytes > 0 && downloadedBytes !== totalBytes) {
+              fail(new Error('Model download was incomplete. Please try again.'))
+              return
             }
-            fs.renameSync(tempPath, targetPath)
+            try {
+              if (fs.existsSync(targetPath)) {
+                fs.unlinkSync(targetPath)
+              }
+              fs.renameSync(tempPath, targetPath)
+            } catch (err: any) {
+              fail(err)
+              return
+            }
+            settled = true
             resolve(targetPath)
           })
         })
 
-        fileStream.on('error', (err) => {
-          if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath)
-          reject(err)
-        })
+        fileStream.on('error', (err) => fail(err))
       })
 
+      req.setTimeout(30_000, () => req.destroy(new Error('Model download timed out (no data for 30s).')))
+
       req.on('error', (err) => {
-        if (fs.existsSync(tempPath)) {
-          try {
-            fs.unlinkSync(tempPath)
-          } catch {
-            // ignore
-          }
-        }
         const errCode = (err as any)?.code || ''
         if (errCode === 'ENOTFOUND' || errCode === 'ECONNREFUSED' || errCode === 'ETIMEDOUT') {
-          reject(new Error('No internet connection detected. Please connect to the internet to download AI models.'))
+          fail(new Error('No internet connection detected. Please connect to the internet to download AI models.'))
         } else {
-          reject(err)
+          fail(err)
         }
       })
 

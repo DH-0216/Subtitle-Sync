@@ -67,7 +67,6 @@ const api = {
     startSync: (params: {
       video: string
       sub: string
-      out: string
       mode: SyncMode
       trackIndex?: number | null
       subFps?: number | null

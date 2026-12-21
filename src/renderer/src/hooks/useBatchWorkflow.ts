@@ -5,15 +5,15 @@ import {
   sanitizeFilePaths,
   isVideoFile,
   isSubtitleFile,
-  getFileName,
-  buildSyncedSubtitlePath
+  getFileName
 } from '@shared/fileSanitizer'
 import { formatUserFriendlyError } from '@shared/errorUtils'
 import { AiProviderId } from '@shared/aiModels'
-import { resolveEffectiveAiPrompt } from '@shared/translationPrompts'
+import { resolveEffectiveAiPrompt, needsAiTranslation } from '@shared/translationPrompts'
 import {
   matchVideosWithSubtitles,
   naturalSortPaths,
+  pickTextTrack,
   MatchedPair
 } from '../utils/batchMatcher'
 import { SyncMode } from '../components/Step3Sync'
@@ -925,7 +925,7 @@ export function useBatchWorkflow(options: UseBatchWorkflowOptions = {}) {
     // Pre-flight check for translate / generate with AI translation
     const needsAi =
       activeJobType === 'translate' ||
-      (activeJobType === 'generate' && ['si', 'ta', 'hi', 'es'].includes(generateLanguage))
+      (activeJobType === 'generate' && needsAiTranslation(generateLanguage))
     if (needsAi && !aiApiKey.trim()) {
       toast.error('Please enter your AI API Key in Settings to process AI translation tasks!', {
         duration: 5000,
@@ -1124,12 +1124,9 @@ export function useBatchWorkflow(options: UseBatchWorkflowOptions = {}) {
 
           if (cancelRequestedRef.current) break
 
-          const outPath = buildSyncedSubtitlePath(sub, effectiveSyncMode, false, referenceType)
-
           result = await window.api.engine.startSync({
             video,
             sub,
-            out: outPath,
             mode: effectiveSyncMode,
             referenceType,
             referenceSubTrackIndex,
@@ -1253,17 +1250,7 @@ export function useBatchWorkflow(options: UseBatchWorkflowOptions = {}) {
               throw new Error(`No embedded text subtitle tracks found in "${currentItem.name}".`)
             }
 
-            // Find matching track by preferred language or fallback to default/first
-            let chosenTrack = textTracks.find(
-              (t: any) =>
-                preferredTrackLang &&
-                preferredTrackLang !== 'auto' &&
-                (t.language?.toLowerCase() === preferredTrackLang.toLowerCase() ||
-                 t.title?.toLowerCase().includes(preferredTrackLang.toLowerCase()))
-            )
-            if (!chosenTrack) {
-              chosenTrack = textTracks.find((t: any) => t.isDefault) || textTracks[0]
-            }
+            const chosenTrack = pickTextTrack(textTracks, preferredTrackLang)!
 
             const trackLabel = `Track #${chosenTrack.index + 1} (${chosenTrack.language?.toUpperCase() || 'SUB'})`
             setItems((prev) =>
@@ -1430,17 +1417,7 @@ export function useBatchWorkflow(options: UseBatchWorkflowOptions = {}) {
             completedCountRef.current = completedCount
             addLog(`[BATCH SUCCESS] Extracted ${extractRes.extracted.length} tracks from "${currentItem.name}".`)
           } else {
-            // Find track by preferred language or fallback
-            let chosenTrack = textTracks.find(
-              (t: any) =>
-                extractTrackOption &&
-                extractTrackOption !== 'auto' &&
-                (t.language?.toLowerCase() === extractTrackOption.toLowerCase() ||
-                 t.title?.toLowerCase().includes(extractTrackOption.toLowerCase()))
-            )
-            if (!chosenTrack) {
-              chosenTrack = textTracks.find((t: any) => t.isDefault) || textTracks[0]
-            }
+            const chosenTrack = pickTextTrack(textTracks, extractTrackOption)!
 
             const trackLabel = `Track #${chosenTrack.index + 1} (${chosenTrack.language?.toUpperCase() || 'SUB'}${chosenTrack.title ? ' - ' + chosenTrack.title : ''})`
             setItems((prev) =>

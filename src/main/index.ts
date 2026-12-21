@@ -5,15 +5,14 @@ import { probeVideoFile, findBinary, getSubtitleSyncDetails } from './media'
 import { SyncEngine } from './syncEngine'
 import { parseSrt, getUniqueFilePath, detectLeadingRecap, createRecapTrimmedSrt, readSubtitleFile, assToSrtText } from './srtTools'
 import { analyzeRecommendation } from './recommender'
+import { executeSubtitleGeneration, cancelSubtitleGeneration } from './generatorEngine'
 import {
   getWhisperModelPath,
   getWhisperBinary,
   downloadWhisperModel,
   cancelModelDownload,
-  executeSubtitleGeneration,
-  cancelSubtitleGeneration,
   getAvailableWhisperModels
-} from './generatorEngine'
+} from './services/whisperModelManager'
 import {
   isGeminiModelExcluded,
   isValidGeminiThinkingLevel,
@@ -866,7 +865,6 @@ app.whenReady().then(() => {
   ipcMain.handle('engine:startSync', async (event, params: {
     video: string
     sub: string
-    out: string
     mode: SyncMode
     trackIndex?: number | null
     subFps?: number | null
@@ -875,13 +873,13 @@ app.whenReady().then(() => {
     referenceSubPath?: string | null
     skipIntroRecap?: boolean
   }) => {
-    if (activeSyncEngine) {
-      activeSyncEngine.cancel()
+    // Never stop a running sync (e.g. a batch) because another view started one
+    if (activeSyncEngine && !activeSyncEngine.isCancelled()) {
+      return { success: false, error: 'Another synchronization is already running. Wait for it to finish or cancel it first.' }
     }
 
     params.video = cleanPathString(params.video)
     params.sub = cleanPathString(params.sub)
-    params.out = cleanPathString(params.out)
     if (params.referenceSubPath) {
       params.referenceSubPath = cleanPathString(params.referenceSubPath)
     }
