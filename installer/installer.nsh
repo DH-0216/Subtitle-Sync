@@ -1,7 +1,5 @@
 ; Custom steps for the electron-builder NSIS installer (picked up from directories.buildResources).
 
-!include nsDialogs.nsh
-
 ; electron-builder always puts the header image on the right; drop that so it sits on the left.
 !ifdef MUI_HEADERIMAGE_RIGHT
   !undef MUI_HEADERIMAGE_RIGHT
@@ -58,41 +56,48 @@
 !macroend
 
 !ifndef BUILD_UNINSTALLER
-  Var DesktopShortcutCheckbox
-  Var DesktopShortcutState ; stays empty when the page is never shown (silent install, auto-update)
-
-  !macro customPageAfterChangeDir
-    Page custom shortcutPageShow shortcutPageLeave
-
-    Function shortcutPageShow
-      ${If} ${isUpdated}
-        Abort
-      ${EndIf}
-      !insertmacro MUI_HEADER_TEXT "Shortcuts" "Choose which shortcuts to create."
-      nsDialogs::Create 1018
-      Pop $0
-      ${NSD_CreateCheckbox} 0 0 100% 12u "Create a desktop shortcut"
-      Pop $DesktopShortcutCheckbox
-      ${If} $DesktopShortcutState != ${BST_UNCHECKED}
-        ${NSD_Check} $DesktopShortcutCheckbox
-      ${EndIf}
-      nsDialogs::Show
-    FunctionEnd
-
-    Function shortcutPageLeave
-      ${NSD_GetState} $DesktopShortcutCheckbox $DesktopShortcutState
-    FunctionEnd
-  !macroend
-
-  ; Runs after electron-builder has created its shortcuts, so only the user's choice is applied here.
+  ; The finish page decides the desktop shortcut, so drop the one electron-builder just created.
+  ; Silent installs and auto-updates have no checkbox and keep the default behaviour.
   !macro customInstall
-    ${If} $DesktopShortcutState == ${BST_UNCHECKED}
+    ${IfNot} ${Silent}
+    ${AndIfNot} ${isUpdated}
       WinShell::UninstShortcut "$newDesktopLink"
       Delete "$newDesktopLink"
-    ${ElseIf} $DesktopShortcutState == ${BST_CHECKED}
+    ${EndIf}
+  !macroend
+
+  ; Replaces electron-builder's finish page, so "Run app" (StartApp) is repeated from its template.
+  ; MUI's "show readme" checkbox is reused as the shortcut checkbox.
+  !macro customFinishPage
+    Function StartApp
+      ${if} ${isUpdated}
+        StrCpy $1 "--updated"
+      ${else}
+        StrCpy $1 ""
+      ${endif}
+      ${StdUtils.ExecShellAsUser} $0 "$launchLink" "open" "$1"
+    FunctionEnd
+
+    !define MUI_FINISHPAGE_RUN
+    !define MUI_FINISHPAGE_RUN_FUNCTION "StartApp"
+    !define MUI_FINISHPAGE_SHOWREADME
+    !define MUI_FINISHPAGE_SHOWREADME_TEXT "Create a desktop shortcut"
+    !define MUI_FINISHPAGE_SHOWREADME_FUNCTION createDesktopLink
+    !define MUI_PAGE_CUSTOMFUNCTION_SHOW finishPageShow
+    !insertmacro MUI_PAGE_FINISH
+
+    Function createDesktopLink
       CreateShortCut "$newDesktopLink" "$appExe" "" "$appExe" 0 "" "" "${APP_DESCRIPTION}"
       WinShell::SetLnkAUMI "$newDesktopLink" "${APP_ID}"
-    ${EndIf}
+    FunctionEnd
+
+    ; An update must not bring back a shortcut the user removed.
+    Function finishPageShow
+      ${If} ${isUpdated}
+        ${NSD_Uncheck} $mui.FinishPage.ShowReadme
+        ShowWindow $mui.FinishPage.ShowReadme ${SW_HIDE}
+      ${EndIf}
+    FunctionEnd
   !macroend
 !endif
 
