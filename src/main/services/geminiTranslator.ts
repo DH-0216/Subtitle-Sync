@@ -1,7 +1,16 @@
 import { app } from 'electron'
 import * as fs from 'fs'
 import { join } from 'path'
-import { SrtCue, sanitizeSinhalaScript } from '../srtTools'
+import { SrtCue } from '../srtTools'
+import {
+  cleanTranslationText,
+  buildRequestSignal,
+  cleanApiError,
+  describeRequestError,
+  splitIntoBatches,
+  runTranslationBatches,
+  TranslationBatch
+} from './translationShared'
 import { getGeminiGenerateUrl, getGeminiVerifyUrl } from '@shared/links'
 import {
   AI_MODELS_CONFIG,
@@ -160,14 +169,6 @@ export async function resolveGeminiModel(apiKey: string, onLog: (msg: string) =>
   return candidates[0] || AI_MODELS_CONFIG.GEMINI_EMERGENCY_SEEDS[0]
 }
 
-function cleanTranslationText(text: string, targetLang?: string): string {
-  if (!text) return ''
-  if (targetLang === 'si') {
-    return sanitizeSinhalaScript(text.trim())
-  }
-  return text.replace(/[ \t]{2,}/g, ' ').trim()
-}
-
 function parseGeminiResponseItems(content: string, targetLang?: string): Record<number, string> {
   const parsedMap: Record<number, string> = {}
   let parsedItems: Array<{ index: number; text: string }> = []
@@ -211,14 +212,6 @@ function parseGeminiResponseItems(content: string, targetLang?: string): Record<
   return parsedMap
 }
 
-function buildRequestSignal(abortSignal?: AbortSignal): AbortSignal {
-  const timeoutSignal = AbortSignal.timeout(AI_MODELS_CONFIG.REQUEST_TIMEOUT_MS)
-  if (abortSignal && typeof AbortSignal.any === 'function') {
-    return AbortSignal.any([abortSignal, timeoutSignal])
-  }
-  return abortSignal || timeoutSignal
-}
-
 export async function translateCuesWithGemini(
   cues: SrtCue[],
   apiKey: string,
@@ -248,22 +241,11 @@ export async function translateCuesWithGemini(
 
   const batchSize = AI_MODELS_CONFIG.DEFAULT_BATCH_SIZE
   const instruction = customPrompt && customPrompt.trim().length > 0 ? customPrompt.trim() : DEFAULT_AI_PROMPT
-  const batches: Array<{ batchIdx: number; startIdx: number; cues: SrtCue[] }> = []
-  for (let i = 0; i < cues.length; i += batchSize) {
-    batches.push({
-      batchIdx: batches.length + 1,
-      startIdx: i,
-      cues: cues.slice(i, i + batchSize)
-    })
-  }
-
+  const batches = splitIntoBatches(cues, batchSize)
   const totalBatches = batches.length
-  const batchResults: SrtCue[][] = new Array(totalBatches)
-  let nextBatchPointer = 0
-  let completedBatches = 0
   let rateLimitDetected = false
 
-  const translateSingleBatch = async (batchEntry: { batchIdx: number; startIdx: number; cues: SrtCue[] }): Promise<SrtCue[]> => {
+  const translateSingleBatch = async (batchEntry: TranslationBatch): Promise<SrtCue[]> => {
     const { batchIdx, startIdx, cues: batch } = batchEntry
     if (options?.isCancelled?.()) {
       throw new Error('Subtitle generation cancelled by user.')
@@ -431,9 +413,7 @@ export async function translateCuesWithGemini(
 
             break
           } catch (e: any) {
-            lastErrDetail = e?.name === 'TimeoutError'
-              ? `Request timed out after ${AI_MODELS_CONFIG.REQUEST_TIMEOUT_MS / 1000}s`
-              : (e?.message || 'Network error')
+            lastErrDetail = describeRequestError(e)
             break
           }
         }
@@ -453,16 +433,7 @@ export async function translateCuesWithGemini(
     }
 
     if (!batchSuccess) {
-      let cleanErr = lastErrDetail
-      try {
-        const parsed = JSON.parse(lastErrDetail)
-        if (parsed?.error?.message) {
-          cleanErr = parsed.error.message
-        }
-      } catch {
-        // ignore
-      }
-      throw new Error(`Gemini API: ${cleanErr}`)
+      throw new Error(`Gemini API: ${cleanApiError(lastErrDetail)}`)
     }
 
     return batch.map((c) => ({
@@ -471,32 +442,10 @@ export async function translateCuesWithGemini(
     }))
   }
 
-  const workerCount = Math.min(AI_MODELS_CONFIG.CONCURRENCY, Math.max(1, totalBatches))
-  const runWorker = async (workerIndex: number): Promise<void> => {
-    if (workerIndex > 0 && AI_MODELS_CONFIG.WORKER_STAGGER_MS > 0) {
-      await new Promise((resolve) => setTimeout(resolve, workerIndex * AI_MODELS_CONFIG.WORKER_STAGGER_MS))
-    }
-
-    while (true) {
-      if (options?.isCancelled?.()) {
-        throw new Error('Subtitle generation cancelled by user.')
-      }
-      // If a 429 rate limit was hit, throttle secondary workers down to concurrency 1
-      if (rateLimitDetected && workerIndex > 0) {
-        return
-      }
-      const idx = nextBatchPointer++
-      if (idx >= totalBatches) return
-
-      batchResults[idx] = await translateSingleBatch(batches[idx])
-      options?.onBatchComplete?.(batchResults[idx])
-      completedBatches++
-      if (onProgress) {
-        onProgress(completedBatches, totalBatches)
-      }
-    }
-  }
-
-  await Promise.all(Array.from({ length: workerCount }, (_, idx) => runWorker(idx)))
-  return batchResults.flat()
+  return runTranslationBatches(batches, translateSingleBatch, {
+    isCancelled: options?.isCancelled,
+    isRateLimited: () => rateLimitDetected,
+    onBatchComplete: options?.onBatchComplete,
+    onProgress
+  })
 }

@@ -14,7 +14,6 @@ import {
   getAvailableWhisperModels
 } from './services/whisperModelManager'
 import {
-  isGeminiModelExcluded,
   isValidGeminiThinkingLevel,
   buildDynamicGeminiChain,
   buildDynamicOpenAiChain,
@@ -95,6 +94,7 @@ if (!hasSingleInstanceLock) {
 
 let mainWindow: BrowserWindow | null = null
 let activeSyncEngine: SyncEngine | null = null
+const runningGeneratorJobs = new Set<'generate' | 'translate'>()
 
 // Settings file
 const settingsDir = app.getPath('userData')
@@ -1129,6 +1129,12 @@ app.whenReady().then(() => {
       }
     }
     const job = (params?.sourceType === 'subtitle' || (!params?.video && params?.sourceSubPath)) ? 'translate' : 'generate'
+    // The generator keeps one cancel flag and temp-file list per job kind: a second run of the same kind would reset the first
+    if (runningGeneratorJobs.has(job)) {
+      const what = job === 'translate' ? 'translation' : 'subtitle generation'
+      return { success: false, message: `Another ${what} is already running. Wait for it to finish or cancel it first.` }
+    }
+    runningGeneratorJobs.add(job)
     try {
       const result = await executeSubtitleGeneration(params, (data) => {
         event.sender.send('sync:event', { ...data, job })
@@ -1136,6 +1142,8 @@ app.whenReady().then(() => {
       return result
     } catch (e: any) {
       return { success: false, message: e.message }
+    } finally {
+      runningGeneratorJobs.delete(job)
     }
   })
 

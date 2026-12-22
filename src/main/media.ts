@@ -433,7 +433,7 @@ export function detectSubtitleFps(subPath: string, textSample?: string): number 
   if (name.includes('29.97')) return 29.97
   if (name.includes('24fps') || name.includes('24.0fps')) return 24.0
   if (name.includes('25fps') || name.includes('25.0fps') || name.includes('25.000')) return 25.0
-  if (name.includes('pal')) return 25.0
+  if (/\bpal\b/.test(name)) return 25.0
   if (name.includes('ntsc')) return 23.976
   if (['hdtv', 'bluray', 'bdrip', 'web-dl', 'webrip', 'dvdrip', 'x264', 'x265', 'hevc'].some((t) => name.includes(t))) {
     return 23.976

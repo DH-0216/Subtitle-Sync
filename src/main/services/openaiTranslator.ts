@@ -1,4 +1,13 @@
-import { SrtCue, sanitizeSinhalaScript } from '../srtTools'
+import { SrtCue } from '../srtTools'
+import {
+  cleanTranslationText,
+  buildRequestSignal,
+  cleanApiError,
+  describeRequestError,
+  splitIntoBatches,
+  runTranslationBatches,
+  TranslationBatch
+} from './translationShared'
 import { AI_MODELS_CONFIG, buildDynamicOpenAiChain } from '@shared/aiModels'
 import { DEFAULT_AI_PROMPT } from '@shared/translationPrompts'
 import { EXTERNAL_LINKS } from '@shared/links'
@@ -36,22 +45,6 @@ export async function getOpenAiCandidateModels(apiKey: string, preferredModel?: 
   return buildDynamicOpenAiChain([], preferredModel)
 }
 
-function cleanTranslationText(text: string, targetLang?: string): string {
-  if (!text) return ''
-  if (targetLang === 'si') {
-    return sanitizeSinhalaScript(text.trim())
-  }
-  return text.replace(/[ \t]{2,}/g, ' ').trim()
-}
-
-function buildRequestSignal(abortSignal?: AbortSignal): AbortSignal {
-  const timeoutSignal = AbortSignal.timeout(AI_MODELS_CONFIG.REQUEST_TIMEOUT_MS)
-  if (abortSignal && typeof AbortSignal.any === 'function') {
-    return AbortSignal.any([abortSignal, timeoutSignal])
-  }
-  return abortSignal || timeoutSignal
-}
-
 export async function translateCuesWithOpenAI(
   cues: SrtCue[],
   apiKey: string,
@@ -73,10 +66,7 @@ export async function translateCuesWithOpenAI(
 
   onLog(`[AI TRANSLATION] Initiating OpenAI (${currentModel}) translation...`)
   const instruction = customPrompt && customPrompt.trim().length > 0 ? customPrompt.trim() : DEFAULT_AI_PROMPT
-  const batches: Array<{ batchIdx: number; startIdx: number; cues: SrtCue[] }> = []
-  for (let i = 0; i < cues.length; i += OPENAI_BATCH_SIZE) {
-    batches.push({ batchIdx: batches.length + 1, startIdx: i, cues: cues.slice(i, i + OPENAI_BATCH_SIZE) })
-  }
+  const batches = splitIntoBatches(cues, OPENAI_BATCH_SIZE)
   const totalBatches = batches.length
   const throwIfCancelled = () => {
     if (options?.isCancelled?.()) {
@@ -85,7 +75,7 @@ export async function translateCuesWithOpenAI(
   }
   let rateLimitDetected = false
 
-  const translateSingleBatch = async (entry: { batchIdx: number; startIdx: number; cues: SrtCue[] }): Promise<SrtCue[]> => {
+  const translateSingleBatch = async (entry: TranslationBatch): Promise<SrtCue[]> => {
     const { batchIdx, startIdx, cues: batch } = entry
     throwIfCancelled()
     onLog(`[AI TRANSLATION] Translating batch ${batchIdx} of ${totalBatches}...`)
@@ -168,9 +158,7 @@ export async function translateCuesWithOpenAI(
           break
         } catch (e: any) {
           throwIfCancelled()
-          lastErrDetail = e?.name === 'TimeoutError'
-            ? `Request timed out after ${AI_MODELS_CONFIG.REQUEST_TIMEOUT_MS / 1000}s`
-            : (e?.message || 'Network error')
+          lastErrDetail = describeRequestError(e)
         }
       }
 
@@ -182,16 +170,7 @@ export async function translateCuesWithOpenAI(
 
     const stillMissing = missingCues().length
     if (stillMissing === batch.length) {
-      let cleanErr = lastErrDetail
-      try {
-        const parsed = JSON.parse(lastErrDetail)
-        if (parsed?.error?.message) {
-          cleanErr = parsed.error.message
-        }
-      } catch {
-        // ignore
-      }
-      throw new Error(`OpenAI API: ${cleanErr}`)
+      throw new Error(`OpenAI API: ${cleanApiError(lastErrDetail)}`)
     }
     if (stillMissing > 0) {
       onLog(`[AI TRANSLATION] Notice: ${stillMissing} cue(s) in batch ${batchIdx} kept original text after ${maxRetries} attempts.`)
@@ -200,27 +179,10 @@ export async function translateCuesWithOpenAI(
     return batch.map((c) => ({ ...c, text: lineMap[c.index] || c.text }))
   }
 
-  const batchResults: SrtCue[][] = new Array(totalBatches)
-  let nextBatchPointer = 0
-  let completedBatches = 0
-  const workerCount = Math.min(AI_MODELS_CONFIG.CONCURRENCY, Math.max(1, totalBatches))
-  const runWorker = async (workerIndex: number): Promise<void> => {
-    if (workerIndex > 0 && AI_MODELS_CONFIG.WORKER_STAGGER_MS > 0) {
-      await new Promise((resolve) => setTimeout(resolve, workerIndex * AI_MODELS_CONFIG.WORKER_STAGGER_MS))
-    }
-    while (true) {
-      throwIfCancelled()
-      // After a rate limit (429), continue with a single worker
-      if (rateLimitDetected && workerIndex > 0) return
-      const idx = nextBatchPointer++
-      if (idx >= totalBatches) return
-      batchResults[idx] = await translateSingleBatch(batches[idx])
-      options?.onBatchComplete?.(batchResults[idx])
-      completedBatches++
-      onProgress?.(completedBatches, totalBatches)
-    }
-  }
-
-  await Promise.all(Array.from({ length: workerCount }, (_, idx) => runWorker(idx)))
-  return batchResults.flat()
+  return runTranslationBatches(batches, translateSingleBatch, {
+    isCancelled: options?.isCancelled,
+    isRateLimited: () => rateLimitDetected,
+    onBatchComplete: options?.onBatchComplete,
+    onProgress
+  })
 }

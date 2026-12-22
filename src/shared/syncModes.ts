@@ -82,7 +82,8 @@ export function buildSyncedSubtitlePath(
   const lastDot = subPath.lastIndexOf('.')
   if (lastDot > lastSep && lastDot !== subPath.length - 1) {
     const stem = subPath.substring(0, lastDot)
-    const ext = subPath.substring(lastDot)
+    // Split sync rebuilds the file itself as SRT, so its output is always .srt
+    const ext = mode === 'Split sync' ? '.srt' : subPath.substring(lastDot)
     return `${stem}.${tag}${ext}`
   }
   return `${subPath}.${tag}.srt`

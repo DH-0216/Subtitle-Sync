@@ -115,7 +115,6 @@ let activeRequest: ReturnType<typeof https.get> | null = null
 let activeFileStream: fs.WriteStream | null = null
 let isDownloadCancelled = false
 
-export { compareVersions }
 
 /**
  * Check whether the application is running as a standalone Portable executable

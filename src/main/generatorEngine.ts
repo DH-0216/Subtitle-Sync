@@ -124,7 +124,7 @@ function getTranslationCachePath(cues: any[], keyParts: unknown[]): string | nul
   }
 }
 
-async function translateCuesViaAi(
+export async function translateCuesViaAi(
   cues: any[],
   provider: AiProviderId,
   apiKey: string,
@@ -490,6 +490,8 @@ export async function executeSubtitleGeneration(
       if (isGenerationCancelled) throw new Error('Subtitle generation cancelled by user.')
       finalOutputPath = getUniqueFilePath(finalSrtPath.replace(/\.srt$/, '.vtt'))
       fs.writeFileSync(finalOutputPath, toVtt(fs.readFileSync(finalSrtPath, 'utf-8')), 'utf-8')
+      // The user asked for VTT: drop the intermediate .srt so only one file is left next to the video
+      removeFile(finalSrtPath)
     }
 
     activeCreatedFiles.clear()

@@ -473,101 +473,37 @@ export function useSettingsModalState(props: SettingsModalProps = {}) {
     setUpdateStatusType("normal");
 
     try {
-      if (window.api?.updater?.check) {
-        const info = await window.api.updater.check();
-        if (info.error) {
-          setUpdateStatus(
-            "⚠️ Could not check for updates. No internet connection."
-          );
-          setUpdateStatusType("error");
-          toast.error("Could not check for updates. No internet connection.", {
-            icon: "📡"
-          });
-        } else if (
-          info.updateAvailable &&
-          info.latestVersion &&
-          compareVersions(info.latestVersion, APP_VERSION) > 0
-        ) {
-          setUpdateStatus(`Update available: v${info.latestVersion}`);
-          setUpdateStatusType("success");
-          setUpdateUrl(info.releaseUrl || EXTERNAL_LINKS.GITHUB_RELEASES_PAGE);
-          setLatestUpdateInfo(info);
+      const info = await window.api.updater.check();
+      if (info.error) {
+        setUpdateStatus(
+          "⚠️ Could not check for updates. No internet connection."
+        );
+        setUpdateStatusType("error");
+        toast.error("Could not check for updates. No internet connection.", {
+          icon: "📡"
+        });
+      } else if (
+        info.updateAvailable &&
+        info.latestVersion &&
+        compareVersions(info.latestVersion, APP_VERSION) > 0
+      ) {
+        setUpdateStatus(`Update available: v${info.latestVersion}`);
+        setUpdateStatusType("success");
+        setUpdateUrl(info.releaseUrl || EXTERNAL_LINKS.GITHUB_RELEASES_PAGE);
+        setLatestUpdateInfo(info);
 
-          if (onOpenUpdateModal) {
-            onClose();
-            onOpenUpdateModal(info);
-          }
-        } else {
-          setUpdateStatus(`✅ You're on the latest version (v${APP_VERSION})`);
-          setUpdateStatusType("success");
-          setUpdateUrl(null);
-          toast.success(`You're on the latest version (v${APP_VERSION})!`, {
-            duration: 3000,
-            icon: "✅"
-          });
+        if (onOpenUpdateModal) {
+          onClose();
+          onOpenUpdateModal(info);
         }
       } else {
-        const res = await fetch(EXTERNAL_LINKS.GITHUB_LATEST_RELEASE_API, {
-          headers: { Accept: "application/vnd.github.v3+json" }
+        setUpdateStatus(`✅ You're on the latest version (v${APP_VERSION})`);
+        setUpdateStatusType("success");
+        setUpdateUrl(null);
+        toast.success(`You're on the latest version (v${APP_VERSION})!`, {
+          duration: 3000,
+          icon: "✅"
         });
-
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status}`);
-        }
-
-        const data = await res.json();
-        const latestTag = data.tag_name || "";
-        const cleanLatest = latestTag.replace(/^v/, "");
-        const cleanCurrent = APP_VERSION.replace(/^v/, "");
-
-        if (cleanLatest && compareVersions(cleanLatest, cleanCurrent) > 0) {
-          const assets = Array.isArray(data.assets) ? data.assets : [];
-          const setupAsset =
-            assets.find(
-              (a: any) =>
-                (a.name || "").toLowerCase() === "subtitlesync-setup.exe"
-            ) ||
-            assets.find(
-              (a: any) =>
-                (a.name || "").toLowerCase().includes("setup") &&
-                (a.name || "").endsWith(".exe")
-            ) ||
-            assets.find((a: any) => (a.name || "").endsWith(".exe"));
-
-          const modalInfo = {
-            updateAvailable: true,
-            currentVersion: cleanCurrent,
-            latestVersion: cleanLatest,
-            releaseName: data.name || latestTag,
-            releaseNotes:
-              data.body || "No release notes provided for this version.",
-            publishedAt: data.published_at,
-            downloadUrl: setupAsset?.browser_download_url,
-            assetName: setupAsset?.name || "SubtitleSync-Setup.exe",
-            assetSize: setupAsset?.size,
-            deltaSize: Math.round((setupAsset?.size || 151000000) * 0.14),
-            isDeltaAvailable: true,
-            releaseUrl: data.html_url || EXTERNAL_LINKS.GITHUB_RELEASES_PAGE
-          };
-
-          setUpdateStatus(`Update available: ${latestTag}`);
-          setUpdateStatusType("success");
-          setUpdateUrl(data.html_url || EXTERNAL_LINKS.GITHUB_RELEASES_PAGE);
-          setLatestUpdateInfo(modalInfo);
-
-          if (onOpenUpdateModal) {
-            onClose();
-            onOpenUpdateModal(modalInfo);
-          }
-        } else {
-          setUpdateStatus(`✅ You're on the latest version (v${APP_VERSION})`);
-          setUpdateStatusType("success");
-          setUpdateUrl(null);
-          toast.success(`You're on the latest version (v${APP_VERSION})!`, {
-            duration: 3000,
-            icon: "✅"
-          });
-        }
       }
     } catch (e: any) {
       setUpdateStatus(

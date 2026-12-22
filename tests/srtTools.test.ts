@@ -10,8 +10,10 @@ import {
   formatSrtTimestamp,
   readSubtitleFile,
   decodeUtf8OrLegacy,
-  assToSrtText
+  assToSrtText,
+  sanitizeOutputSrt
 } from '../src/main/srtTools'
+import { buildSyncedSubtitlePath } from '../src/shared/syncModes'
 
 const tmpDir = fs.mkdtempSync(join(os.tmpdir(), 'srttools_test_'))
 afterAll(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
@@ -115,5 +117,32 @@ describe('parseSrt timing repair cap', () => {
   it('never stretches a repaired cue past the next cue', () => {
     const cues = parseSrt('1\n00:00:10,000 --> 00:00:09,000\nA\n\n2\n00:00:11,000 --> 00:00:12,000\nB\n')
     expect(cues[0].endMs).toBe(11000)
+  })
+})
+
+describe('sanitizeOutputSrt', () => {
+  it('keeps an overlapping sign caption at full length and leaves simultaneous lines in place', () => {
+    const file = join(tmpDir, 'overlap.srt')
+    fs.writeFileSync(
+      file,
+      '1\n00:00:12,000 --> 00:00:14,000\nTalk\n\n2\n00:00:10,000 --> 00:00:40,000\nSIGN\n\n3\n00:00:12,000 --> 00:00:13,500\nOther\n\n4\n00:00:50,000 --> 00:00:49,000\nGone\n'
+    )
+    expect(sanitizeOutputSrt(file)).toBe(true)
+    const cues = parseSrt(fs.readFileSync(file, 'utf-8'))
+    expect(cues.map((c) => [c.text, c.startMs, c.endMs])).toEqual([
+      ['SIGN', 10000, 40000],
+      ['Talk', 12000, 14000],
+      ['Other', 12000, 13500],
+      // parseSrt repairs the inverted cue to 2s, so it is kept, not dropped
+      ['Gone', 50000, 52000]
+    ])
+  })
+})
+
+describe('buildSyncedSubtitlePath', () => {
+  it('writes Split sync output as .srt whatever the input format', () => {
+    expect(buildSyncedSubtitlePath('C:\\m\\Show.vtt', 'Split sync')).toBe('C:\\m\\Show.splitsync.aud.synced.srt')
+    expect(buildSyncedSubtitlePath('C:\\m\\Show.ass', 'Split sync')).toBe('C:\\m\\Show.splitsync.aud.synced.srt')
+    expect(buildSyncedSubtitlePath('C:\\m\\Show.ass', 'Standard')).toBe('C:\\m\\Show.standard.aud.synced.ass')
   })
 })

@@ -16,6 +16,7 @@ import {
   hasSteadySegmentOffsets,
   isNonDialogueCue,
   readSubtitleFile,
+  assToSrtText,
   splitEdgeBanners,
   reattachEdgeBanners,
   isRecapKeywordText,
@@ -524,7 +525,7 @@ export class SyncEngine {
 
       if (isRefSub && options.referenceSubPath && fs.existsSync(options.referenceSubPath)) {
         try {
-          parsedRefCues = parseSrt(readSubtitleFile(options.referenceSubPath))
+          parsedRefCues = parseSrt(assToSrtText(readSubtitleFile(options.referenceSubPath)))
           if (parsedRefCues.length > 0) {
             refDurationSec = parsedRefCues[parsedRefCues.length - 1].endMs / 1000
           }
@@ -574,7 +575,7 @@ export class SyncEngine {
       let rawInputCues: SrtCue[] = []
       try {
         if (fs.existsSync(options.sub)) {
-          rawInputCues = parseSrt(readSubtitleFile(options.sub))
+          rawInputCues = parseSrt(assToSrtText(readSubtitleFile(options.sub)))
         }
       } catch {}
 

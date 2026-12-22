@@ -204,6 +204,8 @@ export function useBatchWorkflow(options: UseBatchWorkflowOptions = {}) {
   const isProcessingRef = useRef(false)
   const cancelRequestedRef = useRef(false)
   const activeItemIdRef = useRef<string | null>(null)
+  // The kind of job the batch is running now, so Stop cancels only that job and not other screens' work
+  const activeStepRef = useRef<'sync' | 'generate' | 'translate' | 'extract' | null>(null)
   const itemsRef = useRef<BatchItem[]>([])
   const activeItemIndexRef = useRef(0)
   const totalItemsCountRef = useRef(0)
@@ -1124,6 +1126,7 @@ export function useBatchWorkflow(options: UseBatchWorkflowOptions = {}) {
 
           if (cancelRequestedRef.current) break
 
+          activeStepRef.current = 'sync'
           result = await window.api.engine.startSync({
             video,
             sub,
@@ -1132,6 +1135,7 @@ export function useBatchWorkflow(options: UseBatchWorkflowOptions = {}) {
             referenceSubTrackIndex,
             skipIntroRecap
           })
+          activeStepRef.current = null
 
           if (cancelRequestedRef.current || result?.cancelled) {
             setItems((prev) =>
@@ -1175,6 +1179,7 @@ export function useBatchWorkflow(options: UseBatchWorkflowOptions = {}) {
         // --- JOB B: Whisper Generate ---
         else if (activeJobType === 'generate') {
           const video = cleanPathString(currentItem.videoPath!)
+          activeStepRef.current = 'generate'
           result = await window.api.generator.startGenerate({
             video,
             sourceType: 'video',
@@ -1187,6 +1192,7 @@ export function useBatchWorkflow(options: UseBatchWorkflowOptions = {}) {
             customPrompt: resolveEffectiveAiPrompt(generateLanguage, aiPrompt, aiPromptsByLang),
             saveBridgeFile: settingsStore.saveBridgeFile
           })
+          activeStepRef.current = null
 
           if (cancelRequestedRef.current || result?.cancelled) {
             setItems((prev) =>
@@ -1262,12 +1268,14 @@ export function useBatchWorkflow(options: UseBatchWorkflowOptions = {}) {
             )
             addLog(`[BATCH TRANSLATE] Extracting embedded ${trackLabel} from "${currentItem.name}"`)
 
+            activeStepRef.current = 'extract'
             const extractRes = await window.api.extractor.extractSingle({
               videoPath: cleanVideoPath,
               track: chosenTrack,
               isTemporary: true,
               cleanTags: true
             })
+            activeStepRef.current = null
 
             if (!extractRes?.success || !extractRes?.outputPath) {
               throw new Error(extractRes?.error || 'Failed to extract embedded subtitle track from video.')
@@ -1281,6 +1289,7 @@ export function useBatchWorkflow(options: UseBatchWorkflowOptions = {}) {
             throw new Error('No subtitle file or embedded track available for translation.')
           }
 
+          activeStepRef.current = 'translate'
           result = await window.api.generator.startGenerate({
             video: cleanPathString(currentItem.videoPath) || '',
             trackIndex: 0,
@@ -1295,6 +1304,7 @@ export function useBatchWorkflow(options: UseBatchWorkflowOptions = {}) {
             customPrompt: resolveEffectiveAiPrompt(translateLanguage, aiPrompt, aiPromptsByLang),
             saveBridgeFile: settingsStore.saveBridgeFile
           })
+          activeStepRef.current = null
 
           if (cancelRequestedRef.current || result?.cancelled) {
             setItems((prev) =>
@@ -1372,11 +1382,13 @@ export function useBatchWorkflow(options: UseBatchWorkflowOptions = {}) {
             )
             addLog(`[BATCH EXTRACT] Extracting all ${textTracks.length} tracks from "${currentItem.name}"...`)
 
+            activeStepRef.current = 'extract'
             const extractRes = await window.api.extractor.extractMultiple({
               videoPath: video,
               tracks: textTracks,
               cleanTags: extractCleanTags
             })
+            activeStepRef.current = null
 
             if (cancelRequestedRef.current || extractRes?.cancelled) {
               setItems((prev) =>
@@ -1429,11 +1441,13 @@ export function useBatchWorkflow(options: UseBatchWorkflowOptions = {}) {
             )
             addLog(`[BATCH EXTRACT] Extracting ${trackLabel} from "${currentItem.name}"...`)
 
+            activeStepRef.current = 'extract'
             const extractRes = await window.api.extractor.extractSingle({
               videoPath: video,
               track: chosenTrack,
               cleanTags: extractCleanTags
             })
+            activeStepRef.current = null
 
             if (cancelRequestedRef.current || extractRes?.cancelled) {
               setItems((prev) =>
@@ -1553,9 +1567,11 @@ export function useBatchWorkflow(options: UseBatchWorkflowOptions = {}) {
     cancelRequestedRef.current = true
     setIsProcessing(false)
     try {
-      await window.api.engine.cancelSync()
-      await window.api.generator.cancelGenerate()
-      await window.api.extractor?.cancel?.()
+      const step = activeStepRef.current
+      activeStepRef.current = null
+      if (step === 'sync') await window.api.engine.cancelSync()
+      else if (step === 'generate' || step === 'translate') await window.api.generator.cancelGenerate(step)
+      else if (step === 'extract') await window.api.extractor?.cancel?.()
     } catch {}
 
     const curId = activeItemIdRef.current

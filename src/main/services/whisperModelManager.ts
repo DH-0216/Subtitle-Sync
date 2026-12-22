@@ -182,7 +182,8 @@ export function getWhisperModelPath(quality: string): string | null {
 }
 
 export function getWhisperBinary(): string | null {
-  return findBinary('whisper') || findBinary('whisper-cli') || findBinary('main')
+  // No 'main' fallback: findBinary also searches PATH, where main.exe is often an unrelated program
+  return findBinary('whisper') || findBinary('whisper-cli')
 }
 
 export async function getAvailableWhisperModels(forceRefresh = false): Promise<{

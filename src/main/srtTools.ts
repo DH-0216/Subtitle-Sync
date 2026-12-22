@@ -287,61 +287,23 @@ export function cleanAndSortCues(cues: SrtCue[]): SrtCue[] {
   if (!cues || cues.length === 0) return []
 
   // Clamp slight negative offsets (e.g. from ffsubsync shifts) to 0, and filter out dead cues
-  const sorted = cues
+  // Overlaps are left alone: they are usually intended (a sign caption on top while people talk),
+  // and trimming them cut such cues short or pushed simultaneous lines late
+  return cues
     .map((c) => ({
       ...c,
       startMs: Math.max(0, c.startMs)
     }))
     .filter((c) => c.endMs > 0 && c.endMs > c.startMs && c.text.trim().length > 0)
     .sort((a, b) => a.startMs - b.startMs)
-
-  const cleaned: SrtCue[] = []
-  let prevEndMs = -1
-
-  for (let i = 0; i < sorted.length; i++) {
-    const cue = sorted[i]
-    let startMs = cue.startMs
-    let endMs = cue.endMs
-
-    // Ensure end is strictly after start (minimum 1.5s default if corrupted/inverted)
-    if (endMs <= startMs) {
-      endMs = startMs + 1500
-    }
-
-    const minReadableDuration = Math.min(Math.max(endMs - startMs, 1000), 1200)
-
-    // Eliminate overlap without crushing either cue's readable duration
-    if (startMs < prevEndMs) {
-      const prevCue = cleaned[cleaned.length - 1]
-      const trimmedPrevEnd = startMs - 50
-      if (prevCue && trimmedPrevEnd - prevCue.startMs >= 800) {
-        prevCue.endMs = trimmedPrevEnd
-      } else {
-        startMs = prevEndMs + 50
-        if (endMs - startMs < minReadableDuration) {
-          endMs = startMs + minReadableDuration
-        }
-      }
-    }
-
-    cleaned.push({
-      index: cleaned.length + 1,
-      startMs,
-      endMs,
-      text: cue.text
-    })
-
-    prevEndMs = endMs
-  }
-
-  return cleaned
+    .map((c, i) => ({ ...c, index: i + 1 }))
 }
 
 /**
  * Sanitizes an SRT file directly on disk:
  * - Drops negative timestamp cues (< 0 ms)
- * - Eliminates overlapping cues after shift adjustments
- * - Ensures startMs < endMs
+ * - Keeps overlapping cues as they are (often intended)
+ * - Drops cues whose end is not after their start
  * - Writes clean, sorted, sequentially re-indexed SRT
  */
 export function sanitizeOutputSrt(filePath: string): boolean {

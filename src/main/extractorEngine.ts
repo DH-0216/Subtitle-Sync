@@ -237,6 +237,9 @@ async function extractTrack(
           reject(err)
         }
       })
+    }).finally(() => {
+      // Once ffmpeg is done the file is finished (or handled below): a later cancel must not delete it
+      if (activeExtractOutputPath === outPath) activeExtractOutputPath = null
     })
 
     if (isExtractionCancelled) {
