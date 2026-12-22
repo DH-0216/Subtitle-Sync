@@ -1,8 +1,9 @@
-import { app, shell, BrowserWindow, ipcMain, dialog, safeStorage, Menu, MenuItem, clipboard, Notification, net, session } from 'electron'
+import { app, shell, BrowserWindow, ipcMain, dialog, Menu, MenuItem, clipboard, Notification, net, session } from 'electron'
 import { join, basename } from 'path'
 import * as fs from 'fs'
 import { probeVideoFile, findBinary, getSubtitleSyncDetails } from './media'
 import { SyncEngine } from './syncEngine'
+import { loadSettings, saveSettings } from './settings'
 import { parseSrt, getUniqueFilePath, detectLeadingRecap, createRecapTrimmedSrt, readSubtitleFile, assToSrtText } from './srtTools'
 import { analyzeRecommendation } from './recommender'
 import { executeSubtitleGeneration, cancelSubtitleGeneration } from './generatorEngine'
@@ -23,7 +24,8 @@ import {
 import {
   extractSingleSubtitleTrack,
   extractMultipleSubtitleTracks,
-  cancelExtraction
+  cancelExtraction,
+  removeCreatedTempFiles
 } from './extractorEngine'
 import {
   checkForAppUpdate,
@@ -97,6 +99,8 @@ let activeSyncEngine: SyncEngine | null = null
 const runningGeneratorJobs = new Set<'generate' | 'translate'>()
 // The extractor keeps one process, cancel flag and callback: a second extraction would hijack the first
 let extractionRunning = false
+// True while a sync holds the extractor for its embedded reference track, so Cancel can stop that extraction too
+let syncOwnsExtraction = false
 const EXTRACTION_BUSY = 'Another subtitle extraction is already running. Wait for it to finish or cancel it first.'
 
 async function runExclusiveExtraction<T>(busyResult: T, job: () => Promise<T>): Promise<T> {
@@ -114,122 +118,6 @@ function isAllowedExternalUrl(rawUrl: string): boolean {
     const parsed = new URL(rawUrl)
     return parsed.protocol === 'https:' || parsed.protocol === 'http:'
   } catch {
-    return false
-  }
-}
-
-// Settings file
-const settingsDir = app.getPath('userData')
-const settingsFile = join(settingsDir, 'settings.json')
-
-// Only these keys may be written from the renderer (settings:save)
-const SETTINGS_KEYS = [
-  'theme',
-  'defaultMode',
-  'checkUpdates',
-  'autoDownloadUpdates',
-  'notificationsEnabled',
-  'defaultSubtitleFormat',
-  'saveBridgeFile',
-  'aiApiKey',
-  'aiProvider',
-  'aiModel',
-  'aiThinkingLevel',
-  'aiPrompt',
-  'aiPromptsByLang'
-] as const
-
-function encryptSecret(plainText: string): string | null {
-  if (!plainText || typeof plainText !== 'string') return ''
-  try {
-    if (safeStorage.isEncryptionAvailable()) {
-      const encrypted = safeStorage.encryptString(plainText)
-      return encrypted.toString('base64')
-    }
-    console.warn('[SECURITY] OS DPAPI/keychain encryption unavailable; refusing to persist API key in plaintext.')
-  } catch (err) {
-    console.error('Failed to encrypt secret with DPAPI:', err)
-  }
-  return null
-}
-
-function decryptSecret(cipherText: string): string {
-  if (!cipherText || typeof cipherText !== 'string') return ''
-  try {
-    if (safeStorage.isEncryptionAvailable()) {
-      const buffer = Buffer.from(cipherText, 'base64')
-      return safeStorage.decryptString(buffer)
-    }
-  } catch (err) {
-    console.warn('[SECURITY] Failed to decrypt stored secret:', err)
-    return ''
-  }
-  return ''
-}
-
-function loadSettings() {
-  try {
-    if (fs.existsSync(settingsFile)) {
-      const raw = JSON.parse(fs.readFileSync(settingsFile, 'utf-8'))
-      const settings = { ...raw }
-
-      // Decrypt encrypted API key if present
-      if (settings.aiApiKeyEncrypted) {
-        settings.aiApiKey = decryptSecret(settings.aiApiKeyEncrypted)
-        delete settings.aiApiKeyEncrypted
-      } else if (settings.aiApiKey) {
-        // Automatically migrate legacy plain-text key to encrypted format on disk
-        saveSettings(settings)
-      }
-
-      return settings
-    }
-  } catch (e) {
-    console.error('Failed to load settings:', e)
-  }
-  return { theme: 'dark', checkUpdates: true, defaultMode: 'Standard', saveBridgeFile: false }
-}
-
-function saveSettings(settings: any) {
-  try {
-    if (!fs.existsSync(settingsDir)) {
-      fs.mkdirSync(settingsDir, { recursive: true })
-    }
-
-    let existingOnDisk: any = {}
-    if (fs.existsSync(settingsFile)) {
-      try {
-        existingOnDisk = JSON.parse(fs.readFileSync(settingsFile, 'utf-8'))
-      } catch {}
-    }
-
-    const incoming: Record<string, unknown> = {}
-    if (settings && typeof settings === 'object' && !Array.isArray(settings)) {
-      for (const key of SETTINGS_KEYS) {
-        if (key in settings) incoming[key] = settings[key]
-      }
-    }
-    const toSave = { ...existingOnDisk, ...incoming }
-
-    // Encrypt sensitive API key using OS DPAPI before writing to disk
-    if (toSave.aiApiKey) {
-      const encrypted = encryptSecret(toSave.aiApiKey)
-      if (encrypted !== null) {
-        toSave.aiApiKeyEncrypted = encrypted
-      }
-    } else if ('aiApiKey' in incoming) {
-      // An empty key means the user cleared it: drop the stored copy too, or it comes back on next load
-      delete toSave.aiApiKeyEncrypted
-    }
-    delete toSave.aiApiKey // Never persist plain-text key to disk JSON
-
-    // Write-then-rename so a crash mid-write cannot leave a truncated settings.json
-    const tmpFile = `${settingsFile}.tmp`
-    fs.writeFileSync(tmpFile, JSON.stringify(toSave, null, 2), 'utf-8')
-    fs.renameSync(tmpFile, settingsFile)
-    return true
-  } catch (e) {
-    console.error('Failed to save settings:', e)
     return false
   }
 }
@@ -904,8 +792,20 @@ app.whenReady().then(() => {
         }
         const extractRes = await runExclusiveExtraction(
           { success: false, error: EXTRACTION_BUSY } as Awaited<ReturnType<typeof extractSingleSubtitleTrack>>,
-          () => extractSingleSubtitleTrack({ videoPath: params.video, track, cleanTags: true, isTemporary: true }, logCb)
+          async () => {
+            syncOwnsExtraction = true
+            try {
+              return await extractSingleSubtitleTrack({ videoPath: params.video, track, cleanTags: true, isTemporary: true }, logCb)
+            } finally {
+              syncOwnsExtraction = false
+            }
+          }
         )
+        // Set before the cancel check so the finally block deletes a finished temp file
+        if (extractRes.outputPath) tempExtractedRefPath = extractRes.outputPath
+        if (currentEngine.isCancelled()) {
+          return { success: false, cancelled: true }
+        }
         if (!extractRes.success || !extractRes.outputPath || !fs.existsSync(extractRes.outputPath)) {
           return fail(
             `Failed to extract embedded reference subtitle: ${extractRes.error || 'Unknown error'}`,
@@ -913,12 +813,8 @@ app.whenReady().then(() => {
             extractRes.error || 'Failed to extract reference subtitle'
           )
         }
-        tempExtractedRefPath = extractRes.outputPath
         resolvedRefSubPath = extractRes.outputPath
         logCb(`[REFERENCE] Extracted embedded subtitle track #${track.index} (${track.language}) for .srt -> .srt alignment.`)
-        if (currentEngine.isCancelled()) {
-          return { success: false, cancelled: true }
-        }
       }
 
       let effectiveSubPath = params.sub
@@ -1026,6 +922,7 @@ app.whenReady().then(() => {
   ipcMain.handle('engine:cancelSync', () => {
     if (activeSyncEngine) {
       activeSyncEngine.cancel()
+      if (syncOwnsExtraction) cancelExtraction()
       return true
     }
     return false
@@ -1220,6 +1117,8 @@ app.whenReady().then(() => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
   })
 })
+
+app.on('will-quit', removeCreatedTempFiles)
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') {

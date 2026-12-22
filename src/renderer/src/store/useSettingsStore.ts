@@ -28,7 +28,7 @@ export interface SettingsState {
   checkUpdates: boolean
   autoDownloadUpdates: boolean
   notificationsEnabled: boolean
-  defaultSubtitleFormat: 'srt' | 'vtt' | 'txt'
+  defaultSubtitleFormat: 'srt' | 'vtt'
   saveBridgeFile: boolean
   aiApiKey: string
   aiProvider: AiProviderId
@@ -43,7 +43,7 @@ export interface SettingsState {
   setCheckUpdates: (check: boolean) => void
   setAutoDownloadUpdates: (auto: boolean) => void
   setNotificationsEnabled: (enabled: boolean) => void
-  setDefaultSubtitleFormat: (format: 'srt' | 'vtt' | 'txt') => void
+  setDefaultSubtitleFormat: (format: 'srt' | 'vtt') => void
   setSaveBridgeFile: (saveBridgeFile: boolean) => void
   setAiApiKey: (key: string) => void
   setAiProvider: (provider: AiProviderId) => void
@@ -156,8 +156,9 @@ export const useSettingsStore = create<SettingsState>((set, get) => {
         if (s.notificationsEnabled !== undefined) {
           set({ notificationsEnabled: s.notificationsEnabled })
         }
+        // Older versions offered 'txt', which never produced a .txt file: anything but vtt loads as srt
         if (s.defaultSubtitleFormat) {
-          set({ defaultSubtitleFormat: s.defaultSubtitleFormat })
+          set({ defaultSubtitleFormat: s.defaultSubtitleFormat === 'vtt' ? 'vtt' : 'srt' })
         }
         if (s.saveBridgeFile !== undefined) {
           set({ saveBridgeFile: s.saveBridgeFile })

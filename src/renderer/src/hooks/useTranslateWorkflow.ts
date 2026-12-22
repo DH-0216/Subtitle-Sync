@@ -53,7 +53,7 @@ export function useTranslateWorkflow(options: UseTranslateWorkflowOptions = {}) 
   const [translateSubPath, setTranslateSubPath] = useState<string | null>(null)
   const [isTempExtraction, setIsTempExtraction] = useState(false)
   const [translateLanguage, setTranslateLanguage] = useState('si')
-  const [translateFormat, setTranslateFormat] = useState<'srt' | 'vtt' | 'txt'>('srt')
+  const [translateFormat, setTranslateFormat] = useState<'srt' | 'vtt'>('srt')
   const [translateSubError, setTranslateSubError] = useState<string | null>(null)
 
   const [isTranslating, setIsTranslating] = useState(false)

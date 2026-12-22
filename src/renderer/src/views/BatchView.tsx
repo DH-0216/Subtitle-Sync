@@ -55,8 +55,8 @@ export interface BatchViewProps {
   setGenerateFormat?: (fmt: 'srt' | 'vtt') => void
   translateLanguage?: string
   setTranslateLanguage?: (lang: string) => void
-  translateFormat?: 'srt' | 'vtt' | 'txt'
-  setTranslateFormat?: (fmt: 'srt' | 'vtt' | 'txt') => void
+  translateFormat?: 'srt' | 'vtt'
+  setTranslateFormat?: (fmt: 'srt' | 'vtt') => void
   translateSource?: 'subtitles' | 'embedded'
   setTranslateSource?: (source: 'subtitles' | 'embedded') => void
   preferredTrackLang?: string

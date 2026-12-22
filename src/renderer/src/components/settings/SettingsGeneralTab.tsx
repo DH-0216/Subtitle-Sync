@@ -5,8 +5,8 @@ import { ThemeSelector, ThemeMode, ToggleSwitch } from '../common'
 export interface SettingsGeneralTabProps {
   theme: ThemeMode
   onSelectTheme: (t: ThemeMode) => void
-  defaultSubtitleFormat?: 'srt' | 'vtt' | 'txt'
-  onSelectDefaultSubtitleFormat?: (fmt: 'srt' | 'vtt' | 'txt') => void
+  defaultSubtitleFormat?: 'srt' | 'vtt'
+  onSelectDefaultSubtitleFormat?: (fmt: 'srt' | 'vtt') => void
   saveBridgeFile?: boolean
   onToggleSaveBridgeFile?: (s: boolean) => void
   checkUpdates: boolean
@@ -71,8 +71,7 @@ export const SettingsGeneralTab: React.FC<SettingsGeneralTabProps> = ({
             {(
               [
                 { id: 'srt', label: 'SRT (Standard)' },
-                { id: 'vtt', label: 'VTT (Web)' },
-                { id: 'txt', label: 'TXT (Plain)' }
+                { id: 'vtt', label: 'VTT (Web)' }
               ] as const
             ).map((fmt) => (
               <button

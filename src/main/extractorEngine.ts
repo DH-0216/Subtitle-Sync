@@ -15,6 +15,18 @@ let activeExtractProcess: ChildProcess | null = null
 let isExtractionCancelled = false
 let activeExtractOutputPath: string | null = null
 let pendingExtractResolve: ((code: number) => void) | null = null
+// Temp files this run of the app extracted; a caller stopped before it used one (e.g. batch Stop) leaves it behind
+const createdTempFiles = new Set<string>()
+
+/** Deletes every temp file the extractor made; called when the app quits. */
+export function removeCreatedTempFiles(): void {
+  for (const file of createdTempFiles) {
+    try {
+      if (fs.existsSync(file)) fs.unlinkSync(file)
+    } catch {}
+  }
+  createdTempFiles.clear()
+}
 
 export interface ExtractSingleParams {
   videoPath: string
@@ -162,6 +174,7 @@ async function extractTrack(
     (isTemporary
       ? join(targetDir, `temp_extract_${Date.now()}_track${track.index + 1}.srt`)
       : buildDefaultSrtOutputPath(videoPath, track, outputDir))
+  if (isTemporary && !outputPath) createdTempFiles.add(outPath)
   const ffmpegRaw = getFfmpegPath()
   const ffmpeg = resolve(ffmpegRaw)
 

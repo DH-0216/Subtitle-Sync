@@ -140,7 +140,8 @@ describe('sanitizeOutputSrt', () => {
 })
 
 describe('buildSyncedSubtitlePath', () => {
-  it('writes Split sync output as .srt whatever the input format', () => {
+  it('writes Split and Smart output as .srt whatever the input format', () => {
+    expect(buildSyncedSubtitlePath('C:\\m\\Show.ass', 'Smart')).toBe('C:\\m\\Show.smart.aud.synced.srt')
     expect(buildSyncedSubtitlePath('C:\\m\\Show.vtt', 'Split sync')).toBe('C:\\m\\Show.splitsync.aud.synced.srt')
     expect(buildSyncedSubtitlePath('C:\\m\\Show.ass', 'Split sync')).toBe('C:\\m\\Show.splitsync.aud.synced.srt')
     expect(buildSyncedSubtitlePath('C:\\m\\Show.ass', 'Standard')).toBe('C:\\m\\Show.standard.aud.synced.ass')

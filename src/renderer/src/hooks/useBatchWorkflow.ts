@@ -179,7 +179,7 @@ export function useBatchWorkflow(options: UseBatchWorkflowOptions = {}) {
   const [generateFormat, setGenerateFormat] = useState<'srt' | 'vtt'>('srt')
 
   const [translateLanguage, setTranslateLanguage] = useState('si')
-  const [translateFormat, setTranslateFormat] = useState<'srt' | 'vtt' | 'txt'>('srt')
+  const [translateFormat, setTranslateFormat] = useState<'srt' | 'vtt'>('srt')
   const [translateSource, setTranslateSourceState] = useState<'subtitles' | 'embedded'>('subtitles')
 
   const setTranslateSource = useCallback((source: 'subtitles' | 'embedded') => {
@@ -301,7 +301,7 @@ export function useBatchWorkflow(options: UseBatchWorkflowOptions = {}) {
     if (!window.api?.extractor?.onEvent) return
     const unsub = window.api.extractor.onEvent((event: any) => {
       if (isProcessingRef.current) {
-        handleEngineEvent(event)
+        handleEngineEvent({ ...event, job: 'extract' })
       }
     })
     return () => unsub()
@@ -887,6 +887,8 @@ export function useBatchWorkflow(options: UseBatchWorkflowOptions = {}) {
   const handleEngineEvent = useCallback((event: any) => {
     const curId = activeItemIdRef.current
     if (!curId) return
+    // Other screens may run a job of another kind at the same time: only the batch's current step counts
+    if (event.job !== activeStepRef.current) return
 
     if (event.type === 'progress') {
       const pct = typeof event.percent === 'number' ? Math.max(0, Math.min(100, Math.round(event.percent))) : 0

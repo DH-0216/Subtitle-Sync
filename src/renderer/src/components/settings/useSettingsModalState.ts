@@ -20,8 +20,8 @@ export interface SettingsModalProps {
   setAutoDownloadUpdates?: (a: boolean) => void;
   notificationsEnabled?: boolean;
   setNotificationsEnabled?: (n: boolean) => void;
-  defaultSubtitleFormat?: 'srt' | 'vtt' | 'txt';
-  setDefaultSubtitleFormat?: (fmt: 'srt' | 'vtt' | 'txt') => void;
+  defaultSubtitleFormat?: 'srt' | 'vtt';
+  setDefaultSubtitleFormat?: (fmt: 'srt' | 'vtt') => void;
   saveBridgeFile?: boolean;
   setSaveBridgeFile?: (s: boolean) => void;
   aiApiKey?: string;
@@ -432,7 +432,7 @@ export function useSettingsModalState(props: SettingsModalProps = {}) {
     );
   };
 
-  const handleSelectDefaultSubtitleFormat = (format: 'srt' | 'vtt' | 'txt') => {
+  const handleSelectDefaultSubtitleFormat = (format: 'srt' | 'vtt') => {
     if (setDefaultSubtitleFormat) {
       setDefaultSubtitleFormat(format);
     }

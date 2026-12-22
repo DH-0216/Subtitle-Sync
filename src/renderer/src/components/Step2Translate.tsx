@@ -6,8 +6,8 @@ import { TRANSLATION_LANGUAGES } from '@shared/translationPrompts'
 interface Step2TranslateProps {
   language: string
   onChangeLanguage: (lang: string) => void
-  format?: 'srt' | 'vtt' | 'txt'
-  onChangeFormat?: (fmt: 'srt' | 'vtt' | 'txt') => void
+  format?: 'srt' | 'vtt'
+  onChangeFormat?: (fmt: 'srt' | 'vtt') => void
   aiApiKey: string
   aiProvider: string
   aiModel: string

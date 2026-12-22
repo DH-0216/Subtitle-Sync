@@ -5,10 +5,11 @@ import { SrtCue } from '../srtTools'
 import {
   cleanTranslationText,
   buildRequestSignal,
-  cleanApiError,
-  describeRequestError,
   splitIntoBatches,
   runTranslationBatches,
+  translateBatchWithRetries,
+  ModelChain,
+  ProviderReply,
   TranslationBatch
 } from './translationShared'
 import { getGeminiGenerateUrl, getGeminiVerifyUrl } from '@shared/links'
@@ -232,214 +233,98 @@ export async function translateCuesWithGemini(
     ? options.thinkingLevel
     : AI_MODELS_CONFIG.THINKING_LEVEL
   onLog(`[AI TRANSLATION] Initiating Gemini ${target.toUpperCase()} translation (Thinking: ${thinkingLevel})...`)
-  let currentModel = (modelChoice && modelChoice !== 'auto')
+  const currentModel = (modelChoice && modelChoice !== 'auto')
     ? modelChoice
     : await resolveGeminiModel(apiKey, onLog)
 
   onLog(`[AI TRANSLATION] Primary model: ${currentModel}`)
-  let candidateModels = await getActiveFallbackChain(apiKey, currentModel, onLog)
+  const chain: ModelChain = { current: currentModel, candidates: await getActiveFallbackChain(apiKey, currentModel, onLog) }
 
-  const batchSize = AI_MODELS_CONFIG.DEFAULT_BATCH_SIZE
   const instruction = customPrompt && customPrompt.trim().length > 0 ? customPrompt.trim() : DEFAULT_AI_PROMPT
-  const batches = splitIntoBatches(cues, batchSize)
+  const batches = splitIntoBatches(cues, AI_MODELS_CONFIG.DEFAULT_BATCH_SIZE)
   const totalBatches = batches.length
   let rateLimitDetected = false
 
-  const translateSingleBatch = async (batchEntry: TranslationBatch): Promise<SrtCue[]> => {
-    const { batchIdx, startIdx, cues: batch } = batchEntry
+  const sendBatch = async (model: string, pending: SrtCue[], contextBlock: string): Promise<ProviderReply> => {
+    const batchInputJson = JSON.stringify(pending.map((c) => ({ index: c.index, text: c.text.replace(/\n/g, ' ') })))
+    const post = (useThinking: boolean) => {
+      const genConfig: any = {
+        temperature: AI_MODELS_CONFIG.TEMPERATURE,
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: 'ARRAY',
+          items: {
+            type: 'OBJECT',
+            properties: {
+              index: { type: 'INTEGER' },
+              text: { type: 'STRING' }
+            },
+            required: ['index', 'text']
+          }
+        }
+      }
+      if (useThinking) {
+        genConfig.thinkingConfig = { thinkingLevel }
+      }
+      return fetch(getGeminiGenerateUrl(model), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey
+        },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: instruction }] },
+          contents: [
+            {
+              parts: [
+                {
+                  text: `${contextBlock}Input Subtitle Cues to Translate (JSON Array — return ONLY these exact indices):\n${batchInputJson}`
+                }
+              ]
+            }
+          ],
+          generationConfig: genConfig
+        }),
+        signal: buildRequestSignal(options?.abortSignal)
+      })
+    }
+
+    let response = await post(true)
+    let detail = response.ok ? '' : await response.text()
+    if (response.status === 400 && detail.toLowerCase().includes('thinkingconfig')) {
+      // Models without thinking support reject thinkingConfig: send the same request without it
+      response = await post(false)
+      detail = response.ok ? '' : await response.text()
+    }
+    if (!response.ok) return { ok: false, status: response.status, detail }
+    const data = await response.json()
+    const content = data?.candidates?.[0]?.content?.parts?.[0]?.text || ''
+    return { ok: true, lines: parseGeminiResponseItems(content, options?.targetLang) }
+  }
+
+  const translateSingleBatch = (batchEntry: TranslationBatch): Promise<SrtCue[]> => {
     if (options?.isCancelled?.()) {
       throw new Error('Subtitle generation cancelled by user.')
     }
+    onLog(`[AI TRANSLATION] Translating batch ${batchEntry.batchIdx} of ${totalBatches}...`)
 
-    onLog(`[AI TRANSLATION] Translating batch ${batchIdx} of ${totalBatches}...`)
-
-    const contextStart = Math.max(0, startIdx - AI_MODELS_CONFIG.CONTEXT_WINDOW_CUES)
-    const contextCues = cues.slice(contextStart, startIdx)
+    const contextStart = Math.max(0, batchEntry.startIdx - AI_MODELS_CONFIG.CONTEXT_WINDOW_CUES)
+    const contextCues = cues.slice(contextStart, batchEntry.startIdx)
     const contextBlock = contextCues.length > 0
       ? `Preceding Dialogue Context (READ-ONLY for tone, pronouns, and continuity — DO NOT translate or include in JSON output):\n${JSON.stringify(
           contextCues.map((c) => ({ index: c.index, text: c.text.replace(/\n/g, ' ') }))
         )}\n\n`
       : ''
 
-    let batchSuccess = false
-    let lastErrDetail = ''
-    const lineMap: Record<number, string> = {}
-    const maxRetries = AI_MODELS_CONFIG.MAX_RETRIES
-
-    for (let attempt = 1; attempt <= maxRetries; attempt++) {
-      if (options?.isCancelled?.()) {
-        throw new Error('Subtitle generation cancelled by user.')
-      }
-
-      const pendingCues = batch.filter((c) => !lineMap[c.index] || lineMap[c.index].length === 0)
-      if (pendingCues.length === 0) {
-        batchSuccess = true
-        break
-      }
-
-      const batchInputJson = JSON.stringify(
-        pendingCues.map((c) => ({
-          index: c.index,
-          text: c.text.replace(/\n/g, ' ')
-        }))
-      )
-
-      const activeCandidates = [
-        currentModel,
-        ...candidateModels.filter((m) => m !== currentModel)
-      ]
-
-      let partialNeedsRetry = false
-
-      for (const model of activeCandidates) {
-        if (options?.isCancelled?.()) {
-          throw new Error('Subtitle generation cancelled by user.')
-        }
-
-        for (const useThinking of [true, false]) {
-          const genConfig: any = {
-            temperature: AI_MODELS_CONFIG.TEMPERATURE,
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: 'ARRAY',
-              items: {
-                type: 'OBJECT',
-                properties: {
-                  index: { type: 'INTEGER' },
-                  text: { type: 'STRING' }
-                },
-                required: ['index', 'text']
-              }
-            }
-          }
-          if (useThinking) {
-            genConfig.thinkingConfig = { thinkingLevel }
-          }
-
-          const requestBody = {
-            systemInstruction: {
-              parts: [{ text: instruction }]
-            },
-            contents: [
-              {
-                parts: [
-                  {
-                    text: `${contextBlock}Input Subtitle Cues to Translate (JSON Array — return ONLY these exact indices):\n${batchInputJson}`
-                  }
-                ]
-              }
-            ],
-            generationConfig: genConfig
-          }
-
-          try {
-            const response = await fetch(getGeminiGenerateUrl(model), {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'x-goog-api-key': apiKey
-              },
-              body: JSON.stringify(requestBody),
-              signal: buildRequestSignal(options?.abortSignal)
-            })
-
-            if (response.ok) {
-              if (model !== currentModel) {
-                currentModel = model
-                onLog(`[AI TRANSLATION] Cascaded to high-availability model: ${model}`)
-              }
-              const data = await response.json()
-              const content = data?.candidates?.[0]?.content?.parts?.[0]?.text || ''
-              const parsedMap = parseGeminiResponseItems(content, options?.targetLang)
-
-              for (const c of pendingCues) {
-                if (parsedMap[c.index]) {
-                  lineMap[c.index] = parsedMap[c.index]
-                }
-              }
-
-              const remaining = batch.filter((c) => !lineMap[c.index] || lineMap[c.index].length === 0)
-              if (remaining.length === 0) {
-                batchSuccess = true
-                break
-              }
-
-              const recoveredCount = pendingCues.length - remaining.length
-              if (attempt < maxRetries && recoveredCount > 0) {
-                onLog(`[AI TRANSLATION] Batch ${batchIdx}: recovered ${recoveredCount}/${pendingCues.length} cues; retrying ${remaining.length} missing cue ID(s)...`)
-                partialNeedsRetry = true
-                break
-              }
-
-              if (attempt === maxRetries && Object.keys(lineMap).length > 0) {
-                onLog(`[AI TRANSLATION] Notice: ${remaining.length} cue(s) in batch ${batchIdx} kept original text after ${maxRetries} attempts.`)
-                batchSuccess = true
-                break
-              }
-
-              lastErrDetail = `Model returned empty/incomplete cues (${remaining.length} missing)`
-              break
-            }
-
-            const status = response.status
-            const errText = await response.text()
-            lastErrDetail = errText
-
-            if (status === 400 && useThinking && errText.toLowerCase().includes('thinkingconfig')) {
-              continue
-            }
-
-            if (status === 404) {
-              onLog(`[AI TRANSLATION] Model '${model}' returned 404 (retired). Evicting from fallback chain and cascading to next candidate...`)
-              evictGeminiModel(model)
-              candidateModels = candidateModels.filter((m) => m !== model)
-              if (currentModel === model) {
-                currentModel = candidateModels[0] || currentModel
-              }
-              break
-            }
-
-            const isCascadeable = [429, 500, 502, 503, 504].includes(status)
-            if (isCascadeable) {
-              if (status === 429) {
-                rateLimitDetected = true
-              }
-              const reason = status === 429
-                ? 'Rate Limit (429)'
-                : `Server High Demand / Outage (${status})`
-              onLog(`[AI TRANSLATION] Model '${model}' experienced ${reason}. Cascading to next candidate in chain...`)
-              break
-            }
-
-            break
-          } catch (e: any) {
-            lastErrDetail = describeRequestError(e)
-            break
-          }
-        }
-
-        if (batchSuccess || partialNeedsRetry) break
-      }
-
-      if (batchSuccess) break
-
-      if (attempt < maxRetries && !options?.isCancelled?.()) {
-        const delayMs = attempt * (partialNeedsRetry ? 800 : AI_MODELS_CONFIG.RETRY_BACKOFF_MS)
-        if (!partialNeedsRetry) {
-          onLog(`[AI TRANSLATION] Temporary provider busy state. Retrying in ${delayMs / 1000}s (attempt ${attempt + 1}/${maxRetries})...`)
-        }
-        await new Promise((resolve) => setTimeout(resolve, delayMs))
-      }
-    }
-
-    if (!batchSuccess) {
-      throw new Error(`Gemini API: ${cleanApiError(lastErrDetail)}`)
-    }
-
-    return batch.map((c) => ({
-      ...c,
-      text: lineMap[c.index] || c.text
-    }))
+    return translateBatchWithRetries(batchEntry, chain, (model, pending) => sendBatch(model, pending, contextBlock), {
+      providerName: 'Gemini',
+      onLog,
+      isCancelled: options?.isCancelled,
+      onRateLimited: () => {
+        rateLimitDetected = true
+      },
+      onModelGone: evictGeminiModel
+    })
   }
 
   return runTranslationBatches(batches, translateSingleBatch, {
