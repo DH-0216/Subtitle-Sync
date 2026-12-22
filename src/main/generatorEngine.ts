@@ -219,9 +219,8 @@ export async function executeSubtitleGeneration(
     if (!sourceSubPath || !fs.existsSync(sourceSubPath)) {
       throw new Error(`Subtitle file not found: ${sourceSubPath || 'None'}`)
     }
-    if (deleteSourceAfter) {
-      activeCreatedFiles.add(sourceSubPath)
-    }
+    // The temp source is not put in activeCreatedFiles (that list belongs to the generate job, whose cancel
+    // would delete it): releaseTempSource below removes it on success, failure and cancel.
 
     const targetBase = video ? video.replace(/\.[^/.]+$/, '') : sourceSubPath.replace(/\.[^/.]+$/, '')
     // Only the caller knows the file is ours: a user's own file can also live under %TEMP% (e.g. opened from a zip)
@@ -242,7 +241,6 @@ export async function executeSubtitleGeneration(
       try {
         fs.unlinkSync(sourceSubPath)
       } catch {}
-      activeCreatedFiles.delete(sourceSubPath)
       return saved
     }
 

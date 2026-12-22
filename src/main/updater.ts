@@ -177,7 +177,8 @@ export async function checkForAppUpdate(): Promise<UpdateInfo> {
     const ymlRes = await fetch(EXTERNAL_LINKS.GITHUB_LATEST_RELEASE_RAW_YML, {
       headers: {
         'User-Agent': `SubtitleSyncStudio/${APP_VERSION}`
-      }
+      },
+      signal: AbortSignal.timeout(10_000)
     })
 
     if (ymlRes.ok) {
@@ -259,7 +260,8 @@ export async function checkForAppUpdate(): Promise<UpdateInfo> {
       headers: {
         Accept: 'application/vnd.github.v3+json',
         'User-Agent': `SubtitleSyncStudio/${APP_VERSION}`
-      }
+      },
+      signal: AbortSignal.timeout(10_000)
     })
 
     if (!res.ok) {
@@ -511,18 +513,14 @@ export function downloadAndInstallUpdate(
 }
 
 /**
- * Writes and starts a script that waits (up to 30s) for this process to exit, then runs the installer
- * silently. With `relaunchExe` it waits for the installer, deletes it and starts the updated app.
+ * Writes `<scriptName>` and starts it detached: it waits (up to 30s) for this process to exit, runs `steps`,
+ * then deletes itself. `args` become %~2, %~3, ... in the script (%~1 is this process's PID).
  */
-function launchInstallerAfterExit(installerPath: string, relaunchExe?: string): void {
-  const runInstaller = relaunchExe
-    ? ['start /wait "" "%INSTALLER%" /S', 'del "%INSTALLER%" >nul 2>nul', 'timeout /t 1 /nobreak >nul', 'start "" "%~3"']
-    : ['start "" "%INSTALLER%" /S']
+function runScriptAfterExit(scriptName: string, steps: string[], args: string[]): void {
   const batContent = [
     '@echo off',
     'setlocal EnableDelayedExpansion',
     'set "APP_PID=%~1"',
-    'set "INSTALLER=%~2"',
     'set /a wait_count=0',
     ':wait_process',
     'tasklist /fi "PID eq %APP_PID%" 2>nul | findstr "%APP_PID%" >nul',
@@ -531,14 +529,24 @@ function launchInstallerAfterExit(installerPath: string, relaunchExe?: string): 
     '    set /a wait_count+=1',
     '    if !wait_count! lss 30 goto wait_process',
     ')',
-    ...runInstaller,
+    ...steps,
     '(goto) 2>nul & del "%~f0"'
   ].join('\r\n') + '\r\n'
 
-  const updateBat = join(getPrivateUpdateDir(), 'launch-setup.bat')
-  fs.writeFileSync(updateBat, batContent, 'utf-8')
-  const args = ['/c', updateBat, String(process.pid), installerPath, ...(relaunchExe ? [relaunchExe] : [])]
-  spawn('cmd.exe', args, { detached: true, stdio: 'ignore' }).unref()
+  const scriptPath = join(getPrivateUpdateDir(), scriptName)
+  fs.writeFileSync(scriptPath, batContent, 'utf-8')
+  spawn('cmd.exe', ['/c', scriptPath, String(process.pid), ...args], { detached: true, stdio: 'ignore' }).unref()
+}
+
+/**
+ * Runs the installer silently once this process exits. With `relaunchExe` it waits for the installer,
+ * deletes it and starts the updated app.
+ */
+function launchInstallerAfterExit(installerPath: string, relaunchExe?: string): void {
+  const steps = relaunchExe
+    ? ['start /wait "" "%~2" /S', 'del "%~2" >nul 2>nul', 'timeout /t 1 /nobreak >nul', 'start "" "%~3"']
+    : ['start "" "%~2" /S']
+  runScriptAfterExit('launch-setup.bat', steps, [installerPath, ...(relaunchExe ? [relaunchExe] : [])])
 }
 
 /**
@@ -546,7 +554,6 @@ function launchInstallerAfterExit(installerPath: string, relaunchExe?: string): 
  */
 export function restartAndInstallApp(): void {
   isRestartingForUpdate = true
-  const pid = process.pid
 
   // 1. Portable Edition Handler: Active process wait loop prevents Windows file locking race conditions
   if (isPortable()) {
@@ -555,45 +562,27 @@ export function restartAndInstallApp(): void {
 
     if (downloadedInstallerPath && fs.existsSync(downloadedInstallerPath) && portableDir) {
       const targetPortablePath = join(portableDir, portableFile)
-      const updateBat = join(getPrivateUpdateDir(), 'update-portable.bat')
 
       try {
-        const batContent = [
-          '@echo off',
-          'setlocal EnableDelayedExpansion',
-          'set "APP_PID=%~1"',
-          'set "UPDATE_FILE=%~2"',
-          'set "TARGET_FILE=%~3"',
-          'set /a wait_count=0',
-          ':wait_process',
-          'tasklist /fi "PID eq %APP_PID%" 2>nul | findstr "%APP_PID%" >nul',
-          'if not errorlevel 1 (',
-          '    timeout /t 1 /nobreak >nul',
-          '    set /a wait_count+=1',
-          '    if !wait_count! lss 30 goto wait_process',
-          ')',
-          'set /a copy_count=0',
-          ':copy_retry',
-          'copy /y "%UPDATE_FILE%" "%TARGET_FILE%" >nul 2>nul',
-          'if errorlevel 1 (',
-          '    timeout /t 1 /nobreak >nul',
-          '    set /a copy_count+=1',
-          '    if !copy_count! lss 15 goto copy_retry',
-          ')',
-          'if exist "%TARGET_FILE%" (',
-          '    del "%UPDATE_FILE%" >nul 2>nul',
-          '    start "" "%TARGET_FILE%"',
-          ')',
-          '(goto) 2>nul & del "%~f0"'
-        ].join('\r\n') + '\r\n'
-
-        fs.writeFileSync(updateBat, batContent, 'utf-8')
-
-        const child = spawn('cmd.exe', ['/c', updateBat, String(pid), downloadedInstallerPath, targetPortablePath], {
-          detached: true,
-          stdio: 'ignore'
-        })
-        child.unref()
+        // Copy over the running exe once it has exited; retried because Windows may hold the file a moment longer
+        runScriptAfterExit(
+          'update-portable.bat',
+          [
+            'set /a copy_count=0',
+            ':copy_retry',
+            'copy /y "%~2" "%~3" >nul 2>nul',
+            'if errorlevel 1 (',
+            '    timeout /t 1 /nobreak >nul',
+            '    set /a copy_count+=1',
+            '    if !copy_count! lss 15 goto copy_retry',
+            ')',
+            'if exist "%~3" (',
+            '    del "%~2" >nul 2>nul',
+            '    start "" "%~3"',
+            ')'
+          ],
+          [downloadedInstallerPath, targetPortablePath]
+        )
 
         setTimeout(() => {
           app.quit()

@@ -95,6 +95,28 @@ if (!hasSingleInstanceLock) {
 let mainWindow: BrowserWindow | null = null
 let activeSyncEngine: SyncEngine | null = null
 const runningGeneratorJobs = new Set<'generate' | 'translate'>()
+// The extractor keeps one process, cancel flag and callback: a second extraction would hijack the first
+let extractionRunning = false
+const EXTRACTION_BUSY = 'Another subtitle extraction is already running. Wait for it to finish or cancel it first.'
+
+async function runExclusiveExtraction<T>(busyResult: T, job: () => Promise<T>): Promise<T> {
+  if (extractionRunning) return busyResult
+  extractionRunning = true
+  try {
+    return await job()
+  } finally {
+    extractionRunning = false
+  }
+}
+
+function isAllowedExternalUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl)
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:'
+  } catch {
+    return false
+  }
+}
 
 // Settings file
 const settingsDir = app.getPath('userData')
@@ -273,15 +295,6 @@ function createWindow(): void {
     mainWindow?.show()
   })
 
-  const isAllowedExternalUrl = (rawUrl: string): boolean => {
-    try {
-      const parsed = new URL(rawUrl)
-      return parsed.protocol === 'https:' || parsed.protocol === 'http:'
-    } catch {
-      return false
-    }
-  }
-
   mainWindow.webContents.setWindowOpenHandler((details) => {
     if (isAllowedExternalUrl(details.url)) {
       shell.openExternal(details.url)
@@ -359,44 +372,28 @@ app.whenReady().then(() => {
 
       for (const raw of paths) {
         const clean = cleanPathString(raw)
-        const fileName = getFileName(clean)
-        const extension = getFileExtension(clean)
-        const category = classifyFileType(clean)
+        // Every early exit is "not valid": only the fields that differ are set below
+        const base: FileValidationItem = {
+          rawPath: String(raw || ''),
+          cleanPath: clean,
+          fileName: clean ? getFileName(clean) : '',
+          extension: clean ? getFileExtension(clean) : '',
+          exists: false,
+          isFile: false,
+          isDirectory: false,
+          sizeBytes: 0,
+          isEmpty: true,
+          category: clean ? classifyFileType(clean) : 'other',
+          isValid: false
+        }
+        const { fileName } = base
 
         if (!clean) {
-          results.push({
-            rawPath: String(raw || ''),
-            cleanPath: '',
-            fileName: '',
-            extension: '',
-            exists: false,
-            isFile: false,
-            isDirectory: false,
-            sizeBytes: 0,
-            isEmpty: true,
-            category: 'other',
-            isValid: false,
-            errorMessage: 'Empty or invalid file path'
-          })
+          results.push({ ...base, errorMessage: 'Empty or invalid file path' })
           continue
         }
-
-        const exists = fs.existsSync(clean)
-        if (!exists) {
-          results.push({
-            rawPath: String(raw),
-            cleanPath: clean,
-            fileName,
-            extension,
-            exists: false,
-            isFile: false,
-            isDirectory: false,
-            sizeBytes: 0,
-            isEmpty: true,
-            category,
-            isValid: false,
-            errorMessage: `File does not exist: "${fileName}"`
-          })
+        if (!fs.existsSync(clean)) {
+          results.push({ ...base, errorMessage: `File does not exist: "${fileName}"` })
           continue
         }
 
@@ -429,58 +426,35 @@ app.whenReady().then(() => {
             }
           }
         } catch (e: any) {
-          results.push({
-            rawPath: String(raw),
-            cleanPath: clean,
-            fileName,
-            extension,
-            exists: true,
-            isFile: false,
-            isDirectory: false,
-            sizeBytes: 0,
-            isEmpty: true,
-            category,
-            isValid: false,
-            errorMessage: `Cannot access "${fileName}": ${e?.message || 'Access error'}`
-          })
+          results.push({ ...base, exists: true, errorMessage: `Cannot access "${fileName}": ${e?.message || 'Access error'}` })
           continue
         }
 
         const isEmpty = isFile && sizeBytes === 0
-        let isValid = true
         let errorMessage: string | undefined
 
         if (isDirectory) {
           if (expected === 'video') {
-            isValid = false
             errorMessage = getUnsupportedFileMessage(clean, 'video', { isDirectory: true })
           } else if (expected === 'subtitle' && (!directorySubtitles || directorySubtitles.length === 0)) {
-            isValid = false
             errorMessage = getUnsupportedFileMessage(clean, 'subtitle', { isDirectory: true })
           }
         } else if (isEmpty) {
-          isValid = false
           errorMessage = getUnsupportedFileMessage(clean, expected === 'subtitle' ? 'subtitle' : 'video', { isEmpty: true })
         } else if (expected === 'video' && !isVideoFile(clean)) {
-          isValid = false
           errorMessage = getUnsupportedFileMessage(clean, 'video')
         } else if (expected === 'subtitle' && !isSubtitleFile(clean)) {
-          isValid = false
           errorMessage = getUnsupportedFileMessage(clean, 'subtitle')
         }
 
         results.push({
-          rawPath: String(raw),
-          cleanPath: clean,
-          fileName,
-          extension,
+          ...base,
           exists: true,
           isFile,
           isDirectory,
           sizeBytes,
           isEmpty,
-          category,
-          isValid,
+          isValid: !errorMessage,
           errorMessage,
           directorySubtitles
         })
@@ -625,14 +599,9 @@ app.whenReady().then(() => {
   })
 
   ipcMain.handle('shell:openExternal', async (_event, url: string) => {
-    try {
-      const parsed = new URL(url)
-      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-        shell.openExternal(url)
-        return true
-      }
-    } catch {}
-    return false
+    if (!isAllowedExternalUrl(url)) return false
+    shell.openExternal(url)
+    return true
   })
 
   // IPC: Settings
@@ -885,6 +854,13 @@ app.whenReady().then(() => {
     let tempExtractedRefPath: string | null = null
     let tempTrimmedSubPath: string | null = null
 
+    const fail = (log: string, status: string, error: string) => {
+      logCb(`[ERROR] ${log}`)
+      statusCb(`Failed: ${status}`)
+      event.sender.send('sync:event', { type: 'done', success: false, score: null })
+      return { success: false, error }
+    }
+
     try {
       params.video = cleanPathString(params.video)
       params.sub = cleanPathString(params.sub)
@@ -894,35 +870,19 @@ app.whenReady().then(() => {
 
       const usingExternalRef = params.referenceType === 'external-sub' && Boolean(params.referenceSubPath)
       if (!usingExternalRef && (!params.video || !fs.existsSync(params.video))) {
-        logCb(`[ERROR] Video file does not exist or cannot be accessed: "${params.video}"`)
-        statusCb('Failed: Video file not found')
-        event.sender.send('sync:event', {
-          type: 'done',
-          success: false,
-          score: null
-        })
-        return { success: false, error: 'Video file not found' }
+        return fail(`Video file does not exist or cannot be accessed: "${params.video}"`, 'Video file not found', 'Video file not found')
       }
 
       if (!params.sub || !fs.existsSync(params.sub)) {
-        logCb(`[ERROR] Subtitle file does not exist or cannot be accessed: "${params.sub}"`)
-        statusCb('Failed: Subtitle file not found')
-        event.sender.send('sync:event', {
-          type: 'done',
-          success: false,
-          score: null
-        })
-        return { success: false, error: 'Subtitle file not found' }
+        return fail(`Subtitle file does not exist or cannot be accessed: "${params.sub}"`, 'Subtitle file not found', 'Subtitle file not found')
       }
 
       let resolvedRefSubPath: string | null = null
 
       if (params.referenceType === 'external-sub') {
         if (!params.referenceSubPath || !fs.existsSync(params.referenceSubPath)) {
-          logCb(`[ERROR] Reference subtitle file not found: "${params.referenceSubPath || ''}"`)
-          statusCb('Failed: Reference subtitle file not found')
-          event.sender.send('sync:event', { type: 'done', success: false, score: null })
-          return { success: false, error: 'Reference subtitle file not found' }
+          const msg = 'Reference subtitle file not found'
+          return fail(`${msg}: "${params.referenceSubPath || ''}"`, msg, msg)
         }
         resolvedRefSubPath = params.referenceSubPath
         logCb(`[REFERENCE] Using external reference subtitle: "${resolvedRefSubPath}"`)
@@ -936,20 +896,22 @@ app.whenReady().then(() => {
         const probeRes = await probeVideoFile(params.video)
         const track = probeRes.subtitleTracks.find((t) => t.index === params.referenceSubTrackIndex)
         if (!track || !track.isText) {
-          logCb(`[ERROR] Embedded subtitle track #${params.referenceSubTrackIndex} not found or not text-based.`)
-          statusCb('Failed: Embedded reference subtitle unavailable')
-          event.sender.send('sync:event', { type: 'done', success: false, score: null })
-          return { success: false, error: 'Embedded reference subtitle track unavailable' }
+          return fail(
+            `Embedded subtitle track #${params.referenceSubTrackIndex} not found or not text-based.`,
+            'Embedded reference subtitle unavailable',
+            'Embedded reference subtitle track unavailable'
+          )
         }
-        const extractRes = await extractSingleSubtitleTrack(
-          { videoPath: params.video, track, cleanTags: true, isTemporary: true },
-          logCb
+        const extractRes = await runExclusiveExtraction(
+          { success: false, error: EXTRACTION_BUSY } as Awaited<ReturnType<typeof extractSingleSubtitleTrack>>,
+          () => extractSingleSubtitleTrack({ videoPath: params.video, track, cleanTags: true, isTemporary: true }, logCb)
         )
         if (!extractRes.success || !extractRes.outputPath || !fs.existsSync(extractRes.outputPath)) {
-          logCb(`[ERROR] Failed to extract embedded reference subtitle: ${extractRes.error || 'Unknown error'}`)
-          statusCb('Failed: Could not extract reference subtitle')
-          event.sender.send('sync:event', { type: 'done', success: false, score: null })
-          return { success: false, error: extractRes.error || 'Failed to extract reference subtitle' }
+          return fail(
+            `Failed to extract embedded reference subtitle: ${extractRes.error || 'Unknown error'}`,
+            'Could not extract reference subtitle',
+            extractRes.error || 'Failed to extract reference subtitle'
+          )
         }
         tempExtractedRefPath = extractRes.outputPath
         resolvedRefSubPath = extractRes.outputPath
@@ -1148,7 +1110,18 @@ app.whenReady().then(() => {
     const logCb = (line: string) => {
       event.sender.send('extractor:event', { type: 'log', message: line })
     }
-    return extractSingleSubtitleTrack(params, logCb)
+    const track = params?.track
+    return runExclusiveExtraction(
+      {
+        success: false,
+        trackIndex: track?.index ?? -1,
+        streamIndex: track?.streamIndex ?? -1,
+        language: track?.language ?? '',
+        title: track?.title ?? '',
+        error: EXTRACTION_BUSY
+      },
+      () => extractSingleSubtitleTrack(params, logCb)
+    )
   })
 
   ipcMain.handle('extractor:extractMultiple', async (event, params) => {
@@ -1162,7 +1135,15 @@ app.whenReady().then(() => {
     const logCb = (line: string) => {
       event.sender.send('extractor:event', { type: 'log', message: line })
     }
-    return extractMultipleSubtitleTracks(params, progressCb, logCb)
+    return runExclusiveExtraction(
+      {
+        success: false,
+        extracted: [],
+        failed: [{ success: false, trackIndex: -1, streamIndex: -1, language: '', title: '', error: EXTRACTION_BUSY }],
+        totalProcessed: 0
+      },
+      () => extractMultipleSubtitleTracks(params, progressCb, logCb)
+    )
   })
 
   ipcMain.handle('extractor:cancel', () => {

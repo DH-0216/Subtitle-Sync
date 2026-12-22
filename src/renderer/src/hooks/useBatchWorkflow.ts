@@ -1055,6 +1055,8 @@ export function useBatchWorkflow(options: UseBatchWorkflowOptions = {}) {
         const cleanVideoPath = cleanPathString(item.videoPath)
         patchItem(item.id, { statusMessage: 'Detecting embedded subtitle tracks...' })
         const probeRes = await window.api.engine.probe(cleanVideoPath)
+        // Stop pressed during the probe cancels nothing in main (no step is active yet), so check here
+        if (cancelRequestedRef.current) return CANCELLED
         const textTracks = (probeRes?.subtitleTracks || []).filter((t: any) => t.isText)
         if (textTracks.length === 0) {
           throw new Error(`No embedded text subtitle tracks found in "${item.name}".`)
@@ -1072,6 +1074,7 @@ export function useBatchWorkflow(options: UseBatchWorkflowOptions = {}) {
           cleanTags: true
         })
         activeStepRef.current = null
+        if (cancelRequestedRef.current || extractRes?.cancelled) return CANCELLED
         if (!extractRes?.success || !extractRes?.outputPath) {
           throw new Error(extractRes?.error || 'Failed to extract embedded subtitle track from video.')
         }
@@ -1079,6 +1082,8 @@ export function useBatchWorkflow(options: UseBatchWorkflowOptions = {}) {
         isTempExtraction = true
       }
 
+      // Never start a paid translation after Stop
+      if (cancelRequestedRef.current) return CANCELLED
       if (!sourceSubToTranslate) {
         throw new Error('No subtitle file or embedded track available for translation.')
       }
