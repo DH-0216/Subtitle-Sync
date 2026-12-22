@@ -126,7 +126,7 @@ export const BatchView: React.FC<BatchViewProps> = (props) => {
   const aiProvider = props.aiProvider ?? settingsStore.aiProvider
   const aiModel = props.aiModel ?? settingsStore.aiModel
   const onOpenSettingsAiTab = props.onOpenSettingsAiTab ?? (() => uiStore.setSettingsModalOpen(true, 'ai'))
-  const lastBatchOutputDir = props.lastBatchOutputDir ?? workflow?.lastBatchOutputDir ?? mediaStore.lastOutputDir
+  const lastBatchOutputDir = props.lastBatchOutputDir ?? workflow?.lastBatchOutputDir
   const onAddFiles = props.onAddFiles ?? workflow?.handleAddFiles ?? (() => {})
   const onAddFolder = props.onAddFolder ?? workflow?.handleAddFolder ?? (() => {})
   const onDropFiles = props.onDropFiles ?? workflow?.handleDropFiles ?? (() => {})
