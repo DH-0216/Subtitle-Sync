@@ -27,7 +27,8 @@ const api = {
     saveSrt: (defaultPath: string) => ipcRenderer.invoke('dialog:saveSrt', defaultPath)
   },
   batch: {
-    scanFolder: (folderPath: string) => ipcRenderer.invoke('batch:scanFolder', folderPath)
+    scanFolder: (folderPath: string, options?: { recursive?: boolean }) =>
+      ipcRenderer.invoke('batch:scanFolder', folderPath, options)
   },
   shell: {
     showItemInFolder: (path: string) => ipcRenderer.invoke('shell:showItemInFolder', path),
@@ -66,7 +67,6 @@ const api = {
     startSync: (params: {
       video: string
       sub: string
-      out: string
       mode: SyncMode
       trackIndex?: number | null
       subFps?: number | null

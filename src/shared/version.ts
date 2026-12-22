@@ -1,4 +1,7 @@
-export const APP_VERSION = '2.4.3'
+// Read from package.json so a release bumps the version in one place only
+import { version } from '../../package.json'
+
+export const APP_VERSION: string = version
 
 /**
  * Compare semantic versions (e.g., "2.2.0" vs "2.1.2")

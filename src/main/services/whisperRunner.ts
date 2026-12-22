@@ -3,6 +3,9 @@ import * as os from 'os'
 import { dirname } from 'path'
 import { spawn } from 'child_process'
 import { parseSrt, writeSrt, removeHallucinationLoops } from '../srtTools'
+import { needsAiTranslation } from '@shared/translationPrompts'
+import { INPUT_FORMAT_ARGS } from '../media'
+import { MAX_WAV_BYTES } from '../limits'
 
 function formatTime(totalSeconds: number): string {
   const m = Math.floor(totalSeconds / 60)
@@ -50,11 +53,13 @@ export async function extractAudioWithFfmpeg(options: {
     const ffmpegArgs = [
       '-y',
       '-threads', '0',
+      ...INPUT_FORMAT_ARGS,
       '-i', video,
       '-map', `0:a:${trackIndex ?? 0}`,
       '-ar', '16000',
       '-ac', '1',
       '-c:a', 'pcm_s16le',
+      '-fs', String(MAX_WAV_BYTES),
       tempWav
     ]
 
@@ -67,6 +72,8 @@ export async function extractAudioWithFfmpeg(options: {
     const proc = spawn(ffmpeg, ffmpegArgs, {
       windowsHide: true,
       cwd: ffmpegDir,
+      // Nothing reads the output; an undrained pipe would stall ffmpeg
+      stdio: 'ignore',
       env: {
         ...process.env,
         PATH: augmentedPath
@@ -79,7 +86,9 @@ export async function extractAudioWithFfmpeg(options: {
         reject(new Error('Subtitle generation cancelled by user.'))
         return
       }
-      if (code === 0 && fs.existsSync(tempWav)) {
+      if (code === 0 && fs.existsSync(tempWav) && fs.statSync(tempWav).size >= MAX_WAV_BYTES) {
+        reject(new Error('The audio track is too long to transcribe.'))
+      } else if (code === 0 && fs.existsSync(tempWav)) {
         resolve()
       } else {
         reject(new Error(`FFmpeg audio extraction failed with exit code ${code}`))
@@ -151,7 +160,7 @@ export async function runWhisperTranscription(options: {
     } else if (language === 'original') {
       const resolvedLang = mapTrackLangToWhisper(trackLanguage)
       whisperArgs.push('-l', resolvedLang)
-    } else if (['si', 'ta', 'hi', 'es'].includes(language)) {
+    } else if (needsAiTranslation(language)) {
       whisperArgs.push('-tr')
     } else {
       whisperArgs.push('-l', 'auto')
@@ -180,7 +189,7 @@ export async function runWhisperTranscription(options: {
     })
     onProcessStart(proc)
 
-    const isAiTranslationRequired = ['si', 'ta', 'hi', 'es'].includes(language)
+    const isAiTranslationRequired = needsAiTranslation(language)
     const whisperRange = isAiTranslationRequired ? 65 : 85
     let lastReportedPercent = 10
     let lastSpokenText = ''

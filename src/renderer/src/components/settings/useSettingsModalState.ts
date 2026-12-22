@@ -1,9 +1,9 @@
 import { useState, useEffect } from "react";
 import toast from "react-hot-toast";
-import { EXTERNAL_LINKS, getGeminiVerifyUrl } from "@shared/links";
+import { EXTERNAL_LINKS } from "@shared/links";
 import { formatUserFriendlyError } from "@shared/errorUtils";
 import { APP_VERSION, compareVersions } from "@shared/version";
-import { AiProviderId, GeminiThinkingLevel, getAiProvider } from "@shared/aiModels";
+import { AiProviderId, GeminiThinkingLevel } from "@shared/aiModels";
 import { getLanguageConfig } from "@shared/translationPrompts";
 import { ThemeMode } from "../common";
 import { useSettingsStore, useUIStore, useUpdaterStore } from "../../store";
@@ -20,8 +20,8 @@ export interface SettingsModalProps {
   setAutoDownloadUpdates?: (a: boolean) => void;
   notificationsEnabled?: boolean;
   setNotificationsEnabled?: (n: boolean) => void;
-  defaultSubtitleFormat?: 'srt' | 'vtt' | 'txt';
-  setDefaultSubtitleFormat?: (fmt: 'srt' | 'vtt' | 'txt') => void;
+  defaultSubtitleFormat?: 'srt' | 'vtt';
+  setDefaultSubtitleFormat?: (fmt: 'srt' | 'vtt') => void;
   saveBridgeFile?: boolean;
   setSaveBridgeFile?: (s: boolean) => void;
   aiApiKey?: string;
@@ -281,80 +281,13 @@ export function useSettingsModalState(props: SettingsModalProps = {}) {
     setVerifyStatus(null);
 
     try {
-      let res: {
-        valid: boolean;
-        message: string;
-        models?: Array<{ id: string; name: string }>;
-      };
-
-      if (window.api?.ai?.verifyKey) {
-        res = await window.api.ai.verifyKey(draftProvider, cleanKey);
-        if (res.valid && res.models && res.models.length > 0) {
-          setAvailableModels(res.models);
-          if (draftModel && draftModel !== "auto") {
-            const exists = res.models.some((m) => m.id === draftModel);
-            if (!exists) {
-              setDraftModel("auto");
-            }
-          }
-        }
-      } else {
-        const providerMeta = getAiProvider(draftProvider);
-        if (draftProvider === "gemini") {
-          const response = await fetch(getGeminiVerifyUrl(), {
-            headers: { "x-goog-api-key": cleanKey },
-          });
-          if (response.ok) {
-            const data = await response.json().catch(() => null);
-            const rawModels = (data?.models || [])
-              .filter((m: any) =>
-                m.supportedGenerationMethods?.includes("generateContent")
-              )
-              .map((m: any) => (m.name || "").replace(/^models\//, ""));
-            const ordered = providerMeta.buildDynamicChain(rawModels);
-            const models = ordered
-              .filter((id) => !id.toLowerCase().includes("preview"))
-              .map((id) => ({ id, name: id }));
-            if (models.length > 0) {
-              setAvailableModels(models);
-            }
-            res = {
-              valid: true,
-              message: `${providerMeta.name} API Key is valid and active!`,
-              models
-            };
-          } else {
-            const data = await response.json().catch(() => null);
-            const errMsg = data?.error?.message || `HTTP ${response.status}`;
-            res = {
-              valid: false,
-              message: `Invalid ${providerMeta.name} Key: ${errMsg}`
-            };
-          }
-        } else {
-          const response = await fetch(EXTERNAL_LINKS.OPENAI_MODELS_API, {
-            headers: { Authorization: `Bearer ${cleanKey}` }
-          });
-          if (response.ok) {
-            const data = await response.json().catch(() => null);
-            const rawIds = (data?.data || []).map((m: any) => m.id || "");
-            const ordered = providerMeta.buildDynamicChain(rawIds);
-            const models = ordered.map((id) => ({ id, name: id }));
-            if (models.length > 0) {
-              setAvailableModels(models);
-            }
-            res = {
-              valid: true,
-              message: `${providerMeta.name} API Key is valid and active!`,
-              models
-            };
-          } else {
-            const data = await response.json().catch(() => null);
-            const errMsg = data?.error?.message || `HTTP ${response.status}`;
-            res = {
-              valid: false,
-              message: `Invalid ${providerMeta.name} Key: ${errMsg}`
-            };
+      const res = await window.api.ai.verifyKey(draftProvider, cleanKey);
+      if (res.valid && res.models && res.models.length > 0) {
+        setAvailableModels(res.models);
+        if (draftModel && draftModel !== "auto") {
+          const exists = res.models.some((m) => m.id === draftModel);
+          if (!exists) {
+            setDraftModel("auto");
           }
         }
       }
@@ -432,7 +365,7 @@ export function useSettingsModalState(props: SettingsModalProps = {}) {
     );
   };
 
-  const handleSelectDefaultSubtitleFormat = (format: 'srt' | 'vtt' | 'txt') => {
+  const handleSelectDefaultSubtitleFormat = (format: 'srt' | 'vtt') => {
     if (setDefaultSubtitleFormat) {
       setDefaultSubtitleFormat(format);
     }
@@ -473,101 +406,37 @@ export function useSettingsModalState(props: SettingsModalProps = {}) {
     setUpdateStatusType("normal");
 
     try {
-      if (window.api?.updater?.check) {
-        const info = await window.api.updater.check();
-        if (info.error) {
-          setUpdateStatus(
-            "⚠️ Could not check for updates. No internet connection."
-          );
-          setUpdateStatusType("error");
-          toast.error("Could not check for updates. No internet connection.", {
-            icon: "📡"
-          });
-        } else if (
-          info.updateAvailable &&
-          info.latestVersion &&
-          compareVersions(info.latestVersion, APP_VERSION) > 0
-        ) {
-          setUpdateStatus(`Update available: v${info.latestVersion}`);
-          setUpdateStatusType("success");
-          setUpdateUrl(info.releaseUrl || EXTERNAL_LINKS.GITHUB_RELEASES_PAGE);
-          setLatestUpdateInfo(info);
+      const info = await window.api.updater.check();
+      if (info.error) {
+        setUpdateStatus(
+          "⚠️ Could not check for updates. No internet connection."
+        );
+        setUpdateStatusType("error");
+        toast.error("Could not check for updates. No internet connection.", {
+          icon: "📡"
+        });
+      } else if (
+        info.updateAvailable &&
+        info.latestVersion &&
+        compareVersions(info.latestVersion, APP_VERSION) > 0
+      ) {
+        setUpdateStatus(`Update available: v${info.latestVersion}`);
+        setUpdateStatusType("success");
+        setUpdateUrl(info.releaseUrl || EXTERNAL_LINKS.GITHUB_RELEASES_PAGE);
+        setLatestUpdateInfo(info);
 
-          if (onOpenUpdateModal) {
-            onClose();
-            onOpenUpdateModal(info);
-          }
-        } else {
-          setUpdateStatus(`✅ You're on the latest version (v${APP_VERSION})`);
-          setUpdateStatusType("success");
-          setUpdateUrl(null);
-          toast.success(`You're on the latest version (v${APP_VERSION})!`, {
-            duration: 3000,
-            icon: "✅"
-          });
+        if (onOpenUpdateModal) {
+          onClose();
+          onOpenUpdateModal(info);
         }
       } else {
-        const res = await fetch(EXTERNAL_LINKS.GITHUB_LATEST_RELEASE_API, {
-          headers: { Accept: "application/vnd.github.v3+json" }
+        setUpdateStatus(`✅ You're on the latest version (v${APP_VERSION})`);
+        setUpdateStatusType("success");
+        setUpdateUrl(null);
+        toast.success(`You're on the latest version (v${APP_VERSION})!`, {
+          duration: 3000,
+          icon: "✅"
         });
-
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status}`);
-        }
-
-        const data = await res.json();
-        const latestTag = data.tag_name || "";
-        const cleanLatest = latestTag.replace(/^v/, "");
-        const cleanCurrent = APP_VERSION.replace(/^v/, "");
-
-        if (cleanLatest && compareVersions(cleanLatest, cleanCurrent) > 0) {
-          const assets = Array.isArray(data.assets) ? data.assets : [];
-          const setupAsset =
-            assets.find(
-              (a: any) =>
-                (a.name || "").toLowerCase() === "subtitlesync-setup.exe"
-            ) ||
-            assets.find(
-              (a: any) =>
-                (a.name || "").toLowerCase().includes("setup") &&
-                (a.name || "").endsWith(".exe")
-            ) ||
-            assets.find((a: any) => (a.name || "").endsWith(".exe"));
-
-          const modalInfo = {
-            updateAvailable: true,
-            currentVersion: cleanCurrent,
-            latestVersion: cleanLatest,
-            releaseName: data.name || latestTag,
-            releaseNotes:
-              data.body || "No release notes provided for this version.",
-            publishedAt: data.published_at,
-            downloadUrl: setupAsset?.browser_download_url,
-            assetName: setupAsset?.name || "SubtitleSync-Setup.exe",
-            assetSize: setupAsset?.size,
-            deltaSize: Math.round((setupAsset?.size || 151000000) * 0.14),
-            isDeltaAvailable: true,
-            releaseUrl: data.html_url || EXTERNAL_LINKS.GITHUB_RELEASES_PAGE
-          };
-
-          setUpdateStatus(`Update available: ${latestTag}`);
-          setUpdateStatusType("success");
-          setUpdateUrl(data.html_url || EXTERNAL_LINKS.GITHUB_RELEASES_PAGE);
-          setLatestUpdateInfo(modalInfo);
-
-          if (onOpenUpdateModal) {
-            onClose();
-            onOpenUpdateModal(modalInfo);
-          }
-        } else {
-          setUpdateStatus(`✅ You're on the latest version (v${APP_VERSION})`);
-          setUpdateStatusType("success");
-          setUpdateUrl(null);
-          toast.success(`You're on the latest version (v${APP_VERSION})!`, {
-            duration: 3000,
-            icon: "✅"
-          });
-        }
       }
     } catch (e: any) {
       setUpdateStatus(
@@ -639,6 +508,8 @@ export function useSettingsModalState(props: SettingsModalProps = {}) {
     setSelectedPromptLang,
     draftApiKey,
     setDraftApiKey,
+    savedApiKey: aiApiKey,
+    savedProvider: aiProvider,
     draftProvider,
     setDraftProvider,
     draftModel,

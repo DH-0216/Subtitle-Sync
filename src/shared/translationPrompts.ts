@@ -201,6 +201,13 @@ export function getPromptForLanguage(code: string): string {
 }
 
 /**
+ * True when a Whisper transcript must be translated by AI into this language (English is spoken-to-text directly).
+ */
+export function needsAiTranslation(code: string): boolean {
+  return code !== 'en' && TRANSLATION_LANGUAGES.some((lang) => lang.code === code)
+}
+
+/**
  * Helper to get the configuration for a specific language code.
  */
 export function getLanguageConfig(code: string): TranslationLanguageConfig {

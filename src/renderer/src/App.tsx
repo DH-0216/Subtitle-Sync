@@ -246,10 +246,9 @@ export default function App() {
 
   // Synchronize default subtitle format across workflow configs
   useEffect(() => {
-    const whisperFormat = defaultSubtitleFormat === 'txt' ? 'srt' : defaultSubtitleFormat
-    generate.setGenerateConfig((prev) => ({ ...prev, format: whisperFormat }))
+    generate.setGenerateConfig((prev) => ({ ...prev, format: defaultSubtitleFormat }))
     translate.setTranslateFormat(defaultSubtitleFormat)
-    batch.setGenerateFormat(whisperFormat)
+    batch.setGenerateFormat(defaultSubtitleFormat)
     batch.setTranslateFormat(defaultSubtitleFormat)
   }, [defaultSubtitleFormat])
 

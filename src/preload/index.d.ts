@@ -17,7 +17,10 @@ export interface IElectronAPI {
     saveSrt: (defaultPath: string) => Promise<string | null>
   }
   batch: {
-    scanFolder: (folderPath: string) => Promise<{ videos: string[]; subtitles: string[] }>
+    scanFolder: (
+      folderPath: string,
+      options?: { recursive?: boolean }
+    ) => Promise<{ videos: string[]; subtitles: string[] }>
   }
   shell: {
     showItemInFolder: (path: string) => Promise<boolean>
@@ -113,7 +116,6 @@ export interface IElectronAPI {
     startSync: (params: {
       video: string
       sub: string
-      out: string
       mode: SyncMode
       trackIndex?: number | null
       subFps?: number | null

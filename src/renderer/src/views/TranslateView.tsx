@@ -29,8 +29,8 @@ export interface TranslateViewProps {
   // Step 2: Language & Format (optional overrides)
   translateLanguage?: string
   onChangeLanguage?: (lang: string) => void
-  translateFormat?: 'srt' | 'vtt' | 'txt'
-  onChangeFormat?: (fmt: 'srt' | 'vtt' | 'txt') => void
+  translateFormat?: 'srt' | 'vtt'
+  onChangeFormat?: (fmt: 'srt' | 'vtt') => void
   aiApiKey?: string
   aiProvider?: string
   aiModel?: string

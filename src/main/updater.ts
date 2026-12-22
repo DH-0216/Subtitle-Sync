@@ -1,12 +1,13 @@
-import * as https from 'https'
 import * as fs from 'fs'
 import * as crypto from 'crypto'
 import { join } from 'path'
 import { app } from 'electron'
 import { spawn } from 'child_process'
+import { system32 } from './media'
 import { autoUpdater, CancellationToken } from 'electron-updater'
 import { EXTERNAL_LINKS } from '../shared/links'
 import { APP_VERSION, compareVersions } from '../shared/version'
+import { downloadToFile } from './services/download'
 
 // Configure differential auto-updater
 autoUpdater.autoDownload = false
@@ -43,31 +44,7 @@ app.on('before-quit', () => {
 
   if (downloadedInstallerPath && fs.existsSync(downloadedInstallerPath)) {
     try {
-      const updateBat = join(getPrivateUpdateDir(), 'launch-setup.bat')
-      const pid = process.pid
-      const batContent = [
-        '@echo off',
-        'setlocal EnableDelayedExpansion',
-        'set "APP_PID=%~1"',
-        'set "INSTALLER=%~2"',
-        'set /a wait_count=0',
-        ':wait_process',
-        'tasklist /fi "PID eq %APP_PID%" 2>nul | findstr "%APP_PID%" >nul',
-        'if not errorlevel 1 (',
-        '    timeout /t 1 /nobreak >nul',
-        '    set /a wait_count+=1',
-        '    if !wait_count! lss 30 goto wait_process',
-        ')',
-        'start "" "%INSTALLER%" /S',
-        '(goto) 2>nul & del "%~f0"'
-      ].join('\r\n') + '\r\n'
-
-      fs.writeFileSync(updateBat, batContent, 'utf-8')
-      const child = spawn('cmd.exe', ['/c', updateBat, String(pid), downloadedInstallerPath], {
-        detached: true,
-        stdio: 'ignore'
-      })
-      child.unref()
+      launchInstallerAfterExit(downloadedInstallerPath)
     } catch (e) {
       console.warn('[UPDATER] Failed to launch setup on app quit:', e)
     }
@@ -111,11 +88,9 @@ interface ParsedLatestYml {
   sha512?: string
 }
 
-let activeRequest: ReturnType<typeof https.get> | null = null
-let activeFileStream: fs.WriteStream | null = null
+let activeDownloadController: AbortController | null = null
 let isDownloadCancelled = false
 
-export { compareVersions }
 
 /**
  * Check whether the application is running as a standalone Portable executable
@@ -127,7 +102,7 @@ export function isPortable(): boolean {
 /**
  * Parse electron-builder's latest.yml format
  */
-function parseLatestYml(yamlText: string): ParsedLatestYml | null {
+export function parseLatestYml(yamlText: string): ParsedLatestYml | null {
   try {
     const versionMatch = yamlText.match(/^version:\s*['"]?([^'"\r\n#]+)['"]?/m)
     if (!versionMatch) return null
@@ -154,32 +129,39 @@ function parseLatestYml(yamlText: string): ParsedLatestYml | null {
  * Fetch official release SHA-256 checksums map from GitHub releases
  */
 async function fetchReleaseChecksums(): Promise<Map<string, string>> {
-  const map = new Map<string, string>()
   try {
     const res = await fetch(EXTERNAL_LINKS.GITHUB_LATEST_RELEASE_CHECKSUMS, {
       headers: {
         'User-Agent': `SubtitleSyncStudio/${APP_VERSION}`
-      }
+      },
+      // A stalled connection must not leave the update stuck on "verifying"
+      signal: AbortSignal.timeout(15_000)
     })
     if (!res.ok) {
       console.warn(`[UPDATER] SHA256SUMS.txt responded with HTTP ${res.status}`)
-      return map
+      return new Map()
     }
-    const text = await res.text()
-    for (const line of text.split(/\r?\n/)) {
-      const trimmed = line.trim()
-      if (!trimmed || trimmed.startsWith('#')) continue
-      const match = trimmed.match(/^([a-fA-F0-9]{64})\s+[*]?(.+)$/)
-      if (match) {
-        const hash = match[1].toLowerCase()
-        const rawFileName = match[2].trim().toLowerCase()
-        const leafFileName = rawFileName.split(/[/\\]/).pop() || rawFileName
-        map.set(rawFileName, hash)
-        map.set(leafFileName, hash)
-      }
-    }
+    return parseChecksums(await res.text())
   } catch (err) {
     console.warn('[UPDATER] Could not fetch SHA256SUMS.txt:', err)
+  }
+  return new Map()
+}
+
+/** Parses `sha256sum` output ("<hash>  name" or "<hash> *name") into lower-case file name -> hash */
+export function parseChecksums(text: string): Map<string, string> {
+  const map = new Map<string, string>()
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed || trimmed.startsWith('#')) continue
+    const match = trimmed.match(/^([a-fA-F0-9]{64})\s+[*]?(.+)$/)
+    if (match) {
+      const hash = match[1].toLowerCase()
+      const rawFileName = match[2].trim().toLowerCase()
+      const leafFileName = rawFileName.split(/[/\\]/).pop() || rawFileName
+      map.set(rawFileName, hash)
+      map.set(leafFileName, hash)
+    }
   }
   return map
 }
@@ -196,7 +178,8 @@ export async function checkForAppUpdate(): Promise<UpdateInfo> {
     const ymlRes = await fetch(EXTERNAL_LINKS.GITHUB_LATEST_RELEASE_RAW_YML, {
       headers: {
         'User-Agent': `SubtitleSyncStudio/${APP_VERSION}`
-      }
+      },
+      signal: AbortSignal.timeout(10_000)
     })
 
     if (ymlRes.ok) {
@@ -278,7 +261,8 @@ export async function checkForAppUpdate(): Promise<UpdateInfo> {
       headers: {
         Accept: 'application/vnd.github.v3+json',
         'User-Agent': `SubtitleSyncStudio/${APP_VERSION}`
-      }
+      },
+      signal: AbortSignal.timeout(10_000)
     })
 
     if (!res.ok) {
@@ -362,7 +346,7 @@ function getPrivateUpdateDir(): string {
   return dir
 }
 
-function isAllowedUpdateUrl(rawUrl: string): boolean {
+export function isAllowedUpdateUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl)
     if (parsed.protocol !== 'https:') return false
@@ -374,197 +358,77 @@ function isAllowedUpdateUrl(rawUrl: string): boolean {
 }
 
 /**
- * Direct HTTP installer download with streaming SHA-256 integrity verification
+ * Full installer download, then SHA-256 check against the release's SHA256SUMS.txt before it may be launched
  */
-function executeDirectDownload(
+async function executeDirectDownload(
   downloadUrl: string,
   onProgress: (progress: UpdateProgress) => void
 ): Promise<UpdateDownloadResult> {
+  if (!downloadUrl || !isAllowedUpdateUrl(downloadUrl)) {
+    throw new Error('Invalid or untrusted update download URL.')
+  }
+  const fileName = isPortable() ? 'SubtitleSync-Portable-Update.exe' : 'SubtitleSync-Setup-Update.exe'
+  const targetAssetFileName = isPortable() ? 'SubtitleSync-Portable.exe' : 'SubtitleSync-Setup.exe'
+  const targetFile = join(getPrivateUpdateDir(), fileName)
+  const partFile = `${targetFile}.part`
+
+  const controller = new AbortController()
+  activeDownloadController = controller
+  try {
+    await downloadToFile(downloadUrl, partFile, {
+      onProgress,
+      signal: controller.signal,
+      isAllowedUrl: isAllowedUpdateUrl
+    })
+  } finally {
+    if (activeDownloadController === controller) activeDownloadController = null
+  }
+
+  const removePart = () => {
+    try {
+      if (fs.existsSync(partFile)) fs.unlinkSync(partFile)
+    } catch {}
+  }
+  const calculatedHash = await sha256OfFile(partFile)
+  console.log(`[UPDATER] Calculated SHA-256 for ${targetAssetFileName}: ${calculatedHash}`)
+  const checksums = await fetchReleaseChecksums()
+  const expectedHash = checksums.get(targetAssetFileName.toLowerCase()) || checksums.get(fileName.toLowerCase())
+
+  if (!expectedHash) {
+    console.error(`[UPDATER] No official SHA-256 entry found for ${targetAssetFileName} in SHA256SUMS.txt. Aborting.`)
+    removePart()
+    throw new Error('Integrity verification failed: Could not verify official SHA-256 checksum for this release.')
+  }
+  if (calculatedHash !== expectedHash.toLowerCase()) {
+    console.error(`[UPDATER] SHA-256 mismatch! Expected: ${expectedHash}, Got: ${calculatedHash}`)
+    removePart()
+    throw new Error(
+      'Integrity verification failed: The downloaded update does not match the official release checksum (corrupt download). Please try downloading again.'
+    )
+  }
+  console.log(`[UPDATER] SHA-256 integrity verified successfully for ${targetAssetFileName}.`)
+  if (isDownloadCancelled) {
+    removePart()
+    throw new Error('Download cancelled by user.')
+  }
+
+  try {
+    if (fs.existsSync(targetFile)) fs.unlinkSync(targetFile)
+    fs.renameSync(partFile, targetFile)
+  } catch (err: any) {
+    throw new Error(`Failed to save installer: ${err.message}`)
+  }
+  downloadedInstallerPath = targetFile
+  return { success: true, readyToInstall: true }
+}
+
+function sha256OfFile(filePath: string): Promise<string> {
   return new Promise((resolve, reject) => {
-    if (!downloadUrl || !isAllowedUpdateUrl(downloadUrl)) {
-      reject(new Error('Invalid or untrusted update download URL.'))
-      return
-    }
-    isDownloadCancelled = false
-    const updateDir = getPrivateUpdateDir()
-    const fileName = isPortable() ? 'SubtitleSync-Portable-Update.exe' : 'SubtitleSync-Setup-Update.exe'
-    const targetAssetFileName = isPortable() ? 'SubtitleSync-Portable.exe' : 'SubtitleSync-Setup.exe'
-    const targetFile = join(updateDir, fileName)
-    const partFile = `${targetFile}.part`
-
-    let downloadedBytes = 0
-    let totalBytes = 0
-    let lastTime = Date.now()
-    let lastBytes = 0
-    let currentSpeed = '0 MB/s'
-
-    // Clean up any stale part file before starting
-    if (fs.existsSync(partFile)) {
-      try {
-        fs.unlinkSync(partFile)
-      } catch {}
-    }
-
-    const executeRequest = (currentUrl: string, redirectCount = 0) => {
-      if (isDownloadCancelled) {
-        reject(new Error('Download cancelled by user.'))
-        return
-      }
-
-      if (redirectCount > 5) {
-        reject(new Error('Too many redirects while downloading update.'))
-        return
-      }
-
-      if (!isAllowedUpdateUrl(currentUrl)) {
-        reject(new Error('Blocked redirect to untrusted or non-HTTPS update URL.'))
-        return
-      }
-
-      const req = https.get(
-        currentUrl,
-        {
-          headers: {
-            'User-Agent': `SubtitleSyncStudio/${APP_VERSION}`
-          }
-        },
-        (res) => {
-          if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-            executeRequest(res.headers.location, redirectCount + 1)
-            return
-          }
-
-          if (res.statusCode !== 200) {
-            reject(new Error(`Failed to download update installer (HTTP ${res.statusCode})`))
-            return
-          }
-
-          totalBytes = parseInt(res.headers['content-length'] || '0', 10)
-          activeFileStream = fs.createWriteStream(partFile)
-          const sha256Hash = crypto.createHash('sha256')
-
-          res.on('data', (chunk) => {
-            if (isDownloadCancelled) {
-              res.destroy()
-              activeFileStream?.close()
-              try {
-                if (fs.existsSync(partFile)) fs.unlinkSync(partFile)
-              } catch {}
-              reject(new Error('Download cancelled by user.'))
-              return
-            }
-
-            sha256Hash.update(chunk)
-            downloadedBytes += chunk.length
-            const now = Date.now()
-            const timeDiff = (now - lastTime) / 1000
-
-            if (timeDiff >= 0.4) {
-              const bytesDiff = downloadedBytes - lastBytes
-              const bytesPerSec = bytesDiff / timeDiff
-              const mbPerSec = bytesPerSec / (1024 * 1024)
-              currentSpeed = `${mbPerSec.toFixed(1)} MB/s`
-              lastTime = now
-              lastBytes = downloadedBytes
-            }
-
-            const percent = totalBytes > 0 ? (downloadedBytes / totalBytes) * 100 : 0
-            onProgress({
-              percent,
-              downloaded: downloadedBytes,
-              total: totalBytes,
-              speed: currentSpeed
-            })
-          })
-
-          res.pipe(activeFileStream)
-
-          activeFileStream.on('finish', () => {
-            activeFileStream?.close(async () => {
-              if (isDownloadCancelled) {
-                try {
-                  if (fs.existsSync(partFile)) fs.unlinkSync(partFile)
-                } catch {}
-                reject(new Error('Download cancelled by user.'))
-                return
-              }
-
-              try {
-                // Verify SHA-256 integrity before saving or launching
-                const calculatedHash = sha256Hash.digest('hex').toLowerCase()
-                console.log(`[UPDATER] Calculated SHA-256 for ${targetAssetFileName}: ${calculatedHash}`)
-
-                const checksums = await fetchReleaseChecksums()
-                const expectedHash =
-                  checksums.get(targetAssetFileName.toLowerCase()) ||
-                  checksums.get(fileName.toLowerCase())
-
-                if (!expectedHash) {
-                  console.error(
-                    `[UPDATER] No official SHA-256 entry found for ${targetAssetFileName} in SHA256SUMS.txt. Aborting.`
-                  )
-                  if (fs.existsSync(partFile)) {
-                    try {
-                      fs.unlinkSync(partFile)
-                    } catch {}
-                  }
-                  reject(
-                    new Error(
-                      'Integrity verification failed: Could not verify official SHA-256 checksum for this release.'
-                    )
-                  )
-                  return
-                }
-
-                if (calculatedHash !== expectedHash.toLowerCase()) {
-                  console.error(
-                    `[UPDATER] SHA-256 mismatch! Expected: ${expectedHash}, Got: ${calculatedHash}`
-                  )
-                  if (fs.existsSync(partFile)) {
-                    try {
-                      fs.unlinkSync(partFile)
-                    } catch {}
-                  }
-                  reject(
-                    new Error(
-                      'Integrity verification failed: The downloaded update does not match the official release checksum (corrupt download). Please try downloading again.'
-                    )
-                  )
-                  return
-                }
-                console.log(`[UPDATER] SHA-256 integrity verified successfully for ${targetAssetFileName}.`)
-
-                if (fs.existsSync(targetFile)) {
-                  fs.unlinkSync(targetFile)
-                }
-                fs.renameSync(partFile, targetFile)
-                downloadedInstallerPath = targetFile
-
-                resolve({ success: true, readyToInstall: true })
-              } catch (err: any) {
-                reject(new Error(`Failed to save installer: ${err.message}`))
-              }
-            })
-          })
-
-          activeFileStream.on('error', (err) => {
-            reject(err)
-          })
-        }
-      )
-
-      activeRequest = req
-
-      req.on('error', (err) => {
-        if (isDownloadCancelled) {
-          resolve({ success: false, error: 'Cancelled' })
-        } else {
-          reject(err)
-        }
-      })
-    }
-
-    executeRequest(downloadUrl)
+    const hash = crypto.createHash('sha256')
+    fs.createReadStream(filePath)
+      .on('data', (chunk) => hash.update(chunk))
+      .on('error', reject)
+      .on('end', () => resolve(hash.digest('hex').toLowerCase()))
   })
 }
 
@@ -606,7 +470,13 @@ export function downloadAndInstallUpdate(
       })
 
       const handleFallback = (err?: any) => {
-        if (fallbackTriggered || isDownloadCancelled) return
+        if (fallbackTriggered) return
+        if (isDownloadCancelled) {
+          fallbackTriggered = true
+          registerPermanentErrorHandler()
+          resolve({ success: false, error: 'Cancelled' })
+          return
+        }
         fallbackTriggered = true
         registerPermanentErrorHandler()
         console.warn('[UPDATER] Differential update not available or failed, falling back to full download:', err?.message || err)
@@ -626,9 +496,12 @@ export function downloadAndInstallUpdate(
         } as any)
 
         autoUpdater.checkForUpdates()
-          .then(() => {
-            if (isDownloadCancelled) return
-            return autoUpdater.downloadUpdate(activeCancellationToken)
+          .then(async () => {
+            if (isDownloadCancelled) {
+              handleFallback()
+              return
+            }
+            await autoUpdater.downloadUpdate(activeCancellationToken)
           })
           .catch(handleFallback)
       } catch (e) {
@@ -640,12 +513,51 @@ export function downloadAndInstallUpdate(
   return executeDirectDownload(downloadUrl, onProgress)
 }
 
+// Full path: cmd.exe would otherwise look for the tool in the current directory first
+const SYSTEM32 = '%SystemRoot%\\System32\\'
+
+/**
+ * Writes `<scriptName>` and starts it detached: it waits (up to 30s) for this process to exit, runs `steps`,
+ * then deletes itself. `vars` are environment variables the steps read, such as %UPDATE_SRC%.
+ */
+export function runScriptAfterExit(scriptName: string, steps: string[], vars: Record<string, string>): void {
+  const batContent = [
+    '@echo off',
+    // Off, so a '!' in a path survives %VAR% expansion
+    'setlocal DisableDelayedExpansion',
+    // Wait-Process, not 'tasklist | findstr': that pipe never returns in a detached, console-less cmd.exe
+    `${SYSTEM32}WindowsPowerShell\\v1.0\\powershell.exe -NoProfile -NonInteractive -Command "Wait-Process -Id %APP_PID% -Timeout 30 -ErrorAction SilentlyContinue"`,
+    ...steps,
+    '(goto) 2>nul & del "%~f0"'
+  ].join('\r\n') + '\r\n'
+
+  const dir = getPrivateUpdateDir()
+  fs.writeFileSync(join(dir, scriptName), batContent, 'utf-8')
+  // Paths travel as environment variables: on the cmd.exe command line a '&' in one would start another command
+  spawn(system32('cmd.exe'), ['/d', '/c', `.\\${scriptName}`], {
+    cwd: dir,
+    env: { ...process.env, APP_PID: String(process.pid), ...vars },
+    detached: true,
+    stdio: 'ignore'
+  }).unref()
+}
+
+/**
+ * Runs the installer silently once this process exits. With `relaunchExe` it waits for the installer,
+ * deletes it and starts the updated app.
+ */
+export function launchInstallerAfterExit(installerPath: string, relaunchExe?: string): void {
+  const steps = relaunchExe
+    ? ['start /wait "" "%UPDATE_SRC%" /S', 'del "%UPDATE_SRC%" >nul 2>nul', `${SYSTEM32}timeout.exe /t 1 /nobreak >nul`, 'start "" "%UPDATE_DST%"']
+    : ['start "" "%UPDATE_SRC%" /S']
+  runScriptAfterExit('launch-setup.bat', steps, { UPDATE_SRC: installerPath, UPDATE_DST: relaunchExe || '' })
+}
+
 /**
  * Restart the app to apply the downloaded update (never called automatically or unexpectedly)
  */
 export function restartAndInstallApp(): void {
   isRestartingForUpdate = true
-  const pid = process.pid
 
   // 1. Portable Edition Handler: Active process wait loop prevents Windows file locking race conditions
   if (isPortable()) {
@@ -654,45 +566,27 @@ export function restartAndInstallApp(): void {
 
     if (downloadedInstallerPath && fs.existsSync(downloadedInstallerPath) && portableDir) {
       const targetPortablePath = join(portableDir, portableFile)
-      const updateBat = join(getPrivateUpdateDir(), 'update-portable.bat')
 
       try {
-        const batContent = [
-          '@echo off',
-          'setlocal EnableDelayedExpansion',
-          'set "APP_PID=%~1"',
-          'set "UPDATE_FILE=%~2"',
-          'set "TARGET_FILE=%~3"',
-          'set /a wait_count=0',
-          ':wait_process',
-          'tasklist /fi "PID eq %APP_PID%" 2>nul | findstr "%APP_PID%" >nul',
-          'if not errorlevel 1 (',
-          '    timeout /t 1 /nobreak >nul',
-          '    set /a wait_count+=1',
-          '    if !wait_count! lss 30 goto wait_process',
-          ')',
-          'set /a copy_count=0',
-          ':copy_retry',
-          'copy /y "%UPDATE_FILE%" "%TARGET_FILE%" >nul 2>nul',
-          'if errorlevel 1 (',
-          '    timeout /t 1 /nobreak >nul',
-          '    set /a copy_count+=1',
-          '    if !copy_count! lss 15 goto copy_retry',
-          ')',
-          'if exist "%TARGET_FILE%" (',
-          '    del "%UPDATE_FILE%" >nul 2>nul',
-          '    start "" "%TARGET_FILE%"',
-          ')',
-          '(goto) 2>nul & del "%~f0"'
-        ].join('\r\n') + '\r\n'
-
-        fs.writeFileSync(updateBat, batContent, 'utf-8')
-
-        const child = spawn('cmd.exe', ['/c', updateBat, String(pid), downloadedInstallerPath, targetPortablePath], {
-          detached: true,
-          stdio: 'ignore'
-        })
-        child.unref()
+        // Copy over the running exe once it has exited; retried because Windows may hold the file a moment longer
+        runScriptAfterExit(
+          'update-portable.bat',
+          [
+            'set /a copy_count=0',
+            ':copy_retry',
+            'copy /y "%UPDATE_SRC%" "%UPDATE_DST%" >nul 2>nul',
+            'if not errorlevel 1 goto copied',
+            `${SYSTEM32}timeout.exe /t 1 /nobreak >nul`,
+            'set /a copy_count+=1',
+            'if %copy_count% lss 15 goto copy_retry',
+            ':copied',
+            'if exist "%UPDATE_DST%" (',
+            '    del "%UPDATE_SRC%" >nul 2>nul',
+            '    start "" "%UPDATE_DST%"',
+            ')'
+          ],
+          { UPDATE_SRC: downloadedInstallerPath, UPDATE_DST: targetPortablePath }
+        )
 
         setTimeout(() => {
           app.quit()
@@ -728,41 +622,7 @@ export function restartAndInstallApp(): void {
   // Executes silently with /S and automatically relaunches the application
   if (downloadedInstallerPath && fs.existsSync(downloadedInstallerPath)) {
     try {
-      const updateBat = join(getPrivateUpdateDir(), 'launch-setup.bat')
-      const currentExe = process.execPath
-
-      const batContent = [
-        '@echo off',
-        'setlocal EnableDelayedExpansion',
-        'set "APP_PID=%~1"',
-        'set "INSTALLER=%~2"',
-        'set "APP_EXE=%~3"',
-        'set /a wait_count=0',
-        ':wait_process',
-        'tasklist /fi "PID eq %APP_PID%" 2>nul | findstr "%APP_PID%" >nul',
-        'if not errorlevel 1 (',
-        '    timeout /t 1 /nobreak >nul',
-        '    set /a wait_count+=1',
-        '    if !wait_count! lss 30 goto wait_process',
-        ')',
-        ':: Run installer silently with /S and wait for completion',
-        'start /wait "" "%INSTALLER%" /S',
-        ':: Clean up downloaded installer',
-        'del "%INSTALLER%" >nul 2>nul',
-        'timeout /t 1 /nobreak >nul',
-        ':: Relaunch updated application',
-        'start "" "%APP_EXE%"',
-        '(goto) 2>nul & del "%~f0"'
-      ].join('\r\n') + '\r\n'
-
-      fs.writeFileSync(updateBat, batContent, 'utf-8')
-
-      const child = spawn('cmd.exe', ['/c', updateBat, String(pid), downloadedInstallerPath, currentExe], {
-        detached: true,
-        stdio: 'ignore'
-      })
-      child.unref()
-
+      launchInstallerAfterExit(downloadedInstallerPath, process.execPath)
       setTimeout(() => {
         app.quit()
       }, 300)
@@ -815,17 +675,7 @@ export function cancelUpdateDownload(): boolean {
     activeCancellationToken = null
   }
 
-  if (activeRequest) {
-    try {
-      activeRequest.destroy()
-    } catch {}
-    activeRequest = null
-  }
-  if (activeFileStream) {
-    try {
-      activeFileStream.close()
-    } catch {}
-    activeFileStream = null
-  }
+  activeDownloadController?.abort()
+  activeDownloadController = null
   return true
 }

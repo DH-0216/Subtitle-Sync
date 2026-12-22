@@ -1,11 +1,10 @@
 import { app } from 'electron'
 import { join, dirname } from 'path'
 import * as fs from 'fs'
-import * as https from 'https'
-import * as http from 'http'
 import { findBinary } from '../media'
 import { getWhisperModelDownloadUrl, EXTERNAL_LINKS } from '@shared/links'
 import { DEFAULT_WHISPER_MODELS } from '@shared/whisperModels'
+import { downloadToFile, DownloadProgress } from './download'
 
 export interface WhisperModelInfo {
   id: string
@@ -22,7 +21,7 @@ export interface WhisperModelInfo {
   isRecommended?: boolean
 }
 
-let activeDownloadRequest: any = null
+let activeDownloadController: AbortController | null = null
 
 export function getModelsDir(): string {
   const dir = join(app.getPath('userData'), 'models')
@@ -123,9 +122,13 @@ const FALLBACK_MODELS_CATALOG: Array<{ id: string; filename: string; sizeBytes: 
 let cachedRemoteModels: Array<{ id: string; filename: string; sizeBytes: number }> | null = null
 let cachedModelsFetchTime = 0
 
+// Model names are plain file names: no separators, ':', '?' or '#' that would change the save path or download URL.
+// Spaces and brackets stay allowed: users name their own model files.
+const SAFE_MODEL_NAME = /^[^\\/:?#]+$/
+
 export function getWhisperModelPath(quality: string): string | null {
   const clean = (quality || '').trim()
-  if (!clean) return null
+  if (!SAFE_MODEL_NAME.test(clean)) return null
 
   const candidates: string[] = []
   if (clean.endsWith('.bin') || clean.endsWith('.gguf')) {
@@ -182,7 +185,8 @@ export function getWhisperModelPath(quality: string): string | null {
 }
 
 export function getWhisperBinary(): string | null {
-  return findBinary('whisper') || findBinary('whisper-cli') || findBinary('main')
+  // No 'main' fallback: findBinary also searches PATH, where main.exe is often an unrelated program
+  return findBinary('whisper') || findBinary('whisper-cli')
 }
 
 export async function getAvailableWhisperModels(forceRefresh = false): Promise<{
@@ -336,114 +340,38 @@ export async function getAvailableWhisperModels(forceRefresh = false): Promise<{
   return { models, source, error: fetchError }
 }
 
-export function downloadWhisperModel(
+export async function downloadWhisperModel(
   quality: string,
-  onProgress: (data: { percent: number; downloaded: number; total: number; speed: string }) => void
+  onProgress: (data: DownloadProgress) => void
 ): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const modelName = quality.endsWith('.bin') || quality.endsWith('.gguf')
-      ? quality
-      : quality.startsWith('ggml-')
-        ? `${quality}.bin`
-        : `ggml-${quality}.bin`
-    const targetPath = join(getModelsDir(), modelName)
-    const tempPath = `${targetPath}.part`
-    const url = getWhisperModelDownloadUrl(modelName)
+  const modelName = quality.endsWith('.bin') || quality.endsWith('.gguf')
+    ? quality
+    : quality.startsWith('ggml-')
+      ? `${quality}.bin`
+      : `ggml-${quality}.bin`
+  if (!SAFE_MODEL_NAME.test(modelName)) throw new Error('Invalid model name.')
+  const targetPath = join(getModelsDir(), modelName)
+  const tempPath = `${targetPath}.part`
 
-    let fileStream: fs.WriteStream | null = null
-    let downloadedBytes = 0
-    let totalBytes = 0
-    let lastTime = Date.now()
-    let lastBytes = 0
-    let currentSpeed = ''
-
-    const executeRequest = (currentUrl: string, redirectCount = 0) => {
-      if (redirectCount > 5) {
-        reject(new Error('Too many redirects while downloading model.'))
-        return
-      }
-
-      const client = currentUrl.startsWith('https') ? https : http
-      const req = client.get(currentUrl, (res) => {
-        if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-          executeRequest(res.headers.location, redirectCount + 1)
-          return
-        }
-
-        if (res.statusCode !== 200) {
-          reject(new Error(`Failed to download model (HTTP ${res.statusCode})`))
-          return
-        }
-
-        totalBytes = parseInt(res.headers['content-length'] || '0', 10)
-        fileStream = fs.createWriteStream(tempPath)
-
-        res.on('data', (chunk) => {
-          downloadedBytes += chunk.length
-          const now = Date.now()
-          const timeDiff = (now - lastTime) / 1000
-
-          if (timeDiff >= 0.5) {
-            const bytesDiff = downloadedBytes - lastBytes
-            const bytesPerSec = bytesDiff / timeDiff
-            const mbPerSec = bytesPerSec / (1024 * 1024)
-            currentSpeed = `${mbPerSec.toFixed(1)} MB/s`
-            lastTime = now
-            lastBytes = downloadedBytes
-          }
-
-          const percent = totalBytes > 0 ? (downloadedBytes / totalBytes) * 100 : 0
-          onProgress({ percent, downloaded: downloadedBytes, total: totalBytes, speed: currentSpeed })
-        })
-
-        res.pipe(fileStream)
-
-        fileStream.on('finish', () => {
-          fileStream?.close(() => {
-            if (fs.existsSync(targetPath)) {
-              fs.unlinkSync(targetPath)
-            }
-            fs.renameSync(tempPath, targetPath)
-            resolve(targetPath)
-          })
-        })
-
-        fileStream.on('error', (err) => {
-          if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath)
-          reject(err)
-        })
-      })
-
-      req.on('error', (err) => {
-        if (fs.existsSync(tempPath)) {
-          try {
-            fs.unlinkSync(tempPath)
-          } catch {
-            // ignore
-          }
-        }
-        const errCode = (err as any)?.code || ''
-        if (errCode === 'ENOTFOUND' || errCode === 'ECONNREFUSED' || errCode === 'ETIMEDOUT') {
-          reject(new Error('No internet connection detected. Please connect to the internet to download AI models.'))
-        } else {
-          reject(err)
-        }
-      })
-
-      activeDownloadRequest = req
+  const controller = new AbortController()
+  activeDownloadController = controller
+  try {
+    await downloadToFile(getWhisperModelDownloadUrl(modelName), tempPath, { onProgress, signal: controller.signal })
+  } catch (err: any) {
+    const errCode = err?.code || ''
+    if (errCode === 'ENOTFOUND' || errCode === 'ECONNREFUSED' || errCode === 'ETIMEDOUT') {
+      throw new Error('No internet connection detected. Please connect to the internet to download AI models.')
     }
-
-    executeRequest(url)
-  })
+    throw err
+  } finally {
+    if (activeDownloadController === controller) activeDownloadController = null
+  }
+  if (fs.existsSync(targetPath)) fs.unlinkSync(targetPath)
+  fs.renameSync(tempPath, targetPath)
+  return targetPath
 }
 
 export function cancelModelDownload(): void {
-  if (activeDownloadRequest) {
-    try {
-      activeDownloadRequest.destroy()
-    } catch (e) {
-      // ignore
-    }
-    activeDownloadRequest = null
-  }
+  activeDownloadController?.abort()
+  activeDownloadController = null
 }

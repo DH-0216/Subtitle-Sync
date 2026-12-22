@@ -50,7 +50,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: bin
-          key: engine-binaries-${{ runner.os }}-v1
+          # Rebuilt whenever the pinned versions in prepare-binaries.ps1 change
+          key: engine-binaries-${{ runner.os }}-${{ hashFiles('scripts/prepare-binaries.ps1', 'scripts/requirements*.txt') }}
 
       - name: Prepare engine binaries
         shell: pwsh
@@ -81,12 +82,12 @@ jobs:
         id: release-meta
         shell: pwsh
         run: |
-          $tag = "${{ github.event.release.tag_name || github.ref_name || inputs.tag }}"
+          $tag = "$env:EVENT_TAG"
           $customTitle = ""
 
           # 1. Manual trigger input
-          if ("${{ inputs.title }}") {
-            $customTitle = "${{ inputs.title }}".Trim()
+          if ($env:INPUT_TITLE) {
+            $customTitle = $env:INPUT_TITLE.Trim()
           }
 
           # 2. Check annotated git tag message (via local git or gh api)
@@ -102,9 +103,9 @@ jobs:
             # As a failsafe, query GitHub API for tag message if not found locally
             if (-not $customTitle) {
               try {
-                $refJson = (gh api "repos/${{ github.repository }}/git/ref/tags/$tag" 2>$null | ConvertFrom-Json)
+                $refJson = (gh api "repos/$env:GITHUB_REPOSITORY/git/ref/tags/$tag" 2>$null | ConvertFrom-Json)
                 if ($refJson -and $refJson.object.type -eq "tag") {
-                  $tagObj = (gh api "repos/${{ github.repository }}/git/tags/$($refJson.object.sha)" 2>$null | ConvertFrom-Json)
+                  $tagObj = (gh api "repos/$env:GITHUB_REPOSITORY/git/tags/$($refJson.object.sha)" 2>$null | ConvertFrom-Json)
                   if ($tagObj -and $tagObj.message) {
                     $apiMsg = ($tagObj.message -split "`r?`n")[0].Trim()
                     if ($apiMsg -and $apiMsg -ne $tag -and $apiMsg -notmatch '^Merge ') {
@@ -187,17 +188,23 @@ jobs:
           Write-Host "Resolved Title: $finalTitle"
 
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          # A newline would add further step outputs
+          $finalTitle = $finalTitle -replace "[`r`n]+", " "
           "title=$finalTitle" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
         env:
+          EVENT_TAG: ${{ github.event.release.tag_name || github.ref_name || inputs.tag }}
+          INPUT_TITLE: ${{ inputs.title }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Prepare Custom Release Notes
         shell: pwsh
         run: |
-          $tag = "${{ steps.release-meta.outputs.tag }}"
-          $title = "${{ steps.release-meta.outputs.title }}"
-          ./scripts/generate-release-notes.ps1 -Tag $tag -Title $title -Repo "${{ github.repository }}"
+          $tag = $env:RELEASE_TAG
+          $title = $env:RELEASE_TITLE
+          ./scripts/generate-release-notes.ps1 -Tag $tag -Title $title -Repo $env:GITHUB_REPOSITORY
         env:
+          RELEASE_TAG: ${{ steps.release-meta.outputs.tag }}
+          RELEASE_TITLE: ${{ steps.release-meta.outputs.title }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Upload Release Assets
@@ -220,12 +227,14 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
         shell: pwsh
         run: |
-          $tag = "${{ steps.release-meta.outputs.tag }}"
-          $title = "${{ steps.release-meta.outputs.title }}"
+          $tag = $env:RELEASE_TAG
+          $title = $env:RELEASE_TITLE
           if ($tag -and $title) {
             gh release edit $tag --title $title --notes-file dist/RELEASE_NOTES.md
           }
         env:
+          RELEASE_TAG: ${{ steps.release-meta.outputs.tag }}
+          RELEASE_TITLE: ${{ steps.release-meta.outputs.title }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Upload Build Artifacts (CI Run)

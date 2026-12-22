@@ -1,21 +1,20 @@
-import { app, shell, BrowserWindow, ipcMain, dialog, safeStorage, Menu, MenuItem, clipboard, Notification, net, session } from 'electron'
+import { app, shell, BrowserWindow, ipcMain, dialog, Menu, MenuItem, clipboard, Notification, net, session } from 'electron'
 import { join, basename } from 'path'
 import * as fs from 'fs'
-import { probeVideoFile, findBinary, getSubtitleSyncDetails } from './media'
+import { probeVideoFile, findBinary, getSubtitleSyncDetails, isSupportedContainer } from './media'
 import { SyncEngine } from './syncEngine'
-import { parseSrt, getUniqueFilePath, detectLeadingRecap, createRecapTrimmedSrt, readSubtitleFile } from './srtTools'
+import { loadSettings, saveSettings } from './settings'
+import { parseSrt, getUniqueFilePath, detectLeadingRecap, createRecapTrimmedSrt, readSubtitleFile, assToSrtText } from './srtTools'
 import { analyzeRecommendation } from './recommender'
+import { executeSubtitleGeneration, cancelSubtitleGeneration } from './generatorEngine'
 import {
   getWhisperModelPath,
   getWhisperBinary,
   downloadWhisperModel,
   cancelModelDownload,
-  executeSubtitleGeneration,
-  cancelSubtitleGeneration,
   getAvailableWhisperModels
-} from './generatorEngine'
+} from './services/whisperModelManager'
 import {
-  isGeminiModelExcluded,
   isValidGeminiThinkingLevel,
   buildDynamicGeminiChain,
   buildDynamicOpenAiChain,
@@ -25,7 +24,8 @@ import {
 import {
   extractSingleSubtitleTrack,
   extractMultipleSubtitleTracks,
-  cancelExtraction
+  cancelExtraction,
+  removeCreatedTempFiles
 } from './extractorEngine'
 import {
   checkForAppUpdate,
@@ -33,8 +33,8 @@ import {
   cancelUpdateDownload,
   restartAndInstallApp
 } from './updater'
-import { EXTERNAL_LINKS, getGeminiVerifyUrl } from '@shared/links'
-import { updateGeminiModelCache } from './services/geminiTranslator'
+import { updateGeminiModelCache, fetchGeminiModelList } from './services/geminiTranslator'
+import { fetchOpenAiModelIds } from './services/openaiTranslator'
 import { APP_VERSION } from '@shared/version'
 import { formatUserFriendlyError } from '@shared/errorUtils'
 import {
@@ -52,101 +52,72 @@ import {
 } from '@shared/fileSanitizer'
 import type { SyncMode, SyncReferenceType } from '@shared/syncModes'
 
+// Main-process errors also go to <userData>/logs/main.log so users can attach it to bug reports
+function writeErrorLog(kind: string, err: unknown): void {
+  try {
+    const logDir = join(app.getPath('userData'), 'logs')
+    fs.mkdirSync(logDir, { recursive: true })
+    const logFile = join(logDir, 'main.log')
+    // Keep the log small: start over once it passes 1 MB
+    if (fs.existsSync(logFile) && fs.statSync(logFile).size > 1024 * 1024) {
+      fs.renameSync(logFile, join(logDir, 'main.old.log'))
+    }
+    const detail = err instanceof Error ? err.stack || err.message : String(err)
+    fs.appendFileSync(logFile, `[${new Date().toISOString()}] v${APP_VERSION} ${kind}: ${detail}\n`, 'utf-8')
+  } catch {
+    // Logging must never crash the app
+  }
+}
+
 // Prevent unhandled errors (e.g. offline network sockets, unexpected stream breaks) from crashing the application
 process.on('uncaughtException', (err) => {
   console.error('[MAIN PROCESS] Uncaught exception safely handled:', err)
+  writeErrorLog('uncaughtException', err)
 })
 
 process.on('unhandledRejection', (reason) => {
   console.warn('[MAIN PROCESS] Unhandled rejection safely handled:', reason)
+  writeErrorLog('unhandledRejection', reason)
 })
+
+// A second copy would write the same settings and output files: focus the running window instead
+const hasSingleInstanceLock = app.requestSingleInstanceLock()
+if (!hasSingleInstanceLock) {
+  app.quit()
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore()
+      mainWindow.show()
+      mainWindow.focus()
+    }
+  })
+}
 
 let mainWindow: BrowserWindow | null = null
 let activeSyncEngine: SyncEngine | null = null
+const runningGeneratorJobs = new Set<'generate' | 'translate'>()
+// The extractor keeps one process, cancel flag and callback: a second extraction would hijack the first
+let extractionRunning = false
+// True while a sync holds the extractor for its embedded reference track, so Cancel can stop that extraction too
+let syncOwnsExtraction = false
+const EXTRACTION_BUSY = 'Another subtitle extraction is already running. Wait for it to finish or cancel it first.'
 
-// Settings file
-const settingsDir = app.getPath('userData')
-const settingsFile = join(settingsDir, 'settings.json')
-
-function encryptSecret(plainText: string): string | null {
-  if (!plainText || typeof plainText !== 'string') return ''
+async function runExclusiveExtraction<T>(busyResult: T, job: () => Promise<T>): Promise<T> {
+  if (extractionRunning) return busyResult
+  extractionRunning = true
   try {
-    if (safeStorage.isEncryptionAvailable()) {
-      const encrypted = safeStorage.encryptString(plainText)
-      return encrypted.toString('base64')
-    }
-    console.warn('[SECURITY] OS DPAPI/keychain encryption unavailable; refusing to persist API key in plaintext.')
-  } catch (err) {
-    console.error('Failed to encrypt secret with DPAPI:', err)
+    return await job()
+  } finally {
+    extractionRunning = false
   }
-  return null
 }
 
-function decryptSecret(cipherText: string): string {
-  if (!cipherText || typeof cipherText !== 'string') return ''
+function isAllowedExternalUrl(rawUrl: string): boolean {
   try {
-    if (safeStorage.isEncryptionAvailable()) {
-      const buffer = Buffer.from(cipherText, 'base64')
-      return safeStorage.decryptString(buffer)
-    }
-  } catch (err) {
-    console.warn('[SECURITY] Failed to decrypt stored secret:', err)
-    return ''
-  }
-  return ''
-}
-
-function loadSettings() {
-  try {
-    if (fs.existsSync(settingsFile)) {
-      const raw = JSON.parse(fs.readFileSync(settingsFile, 'utf-8'))
-      const settings = { ...raw }
-
-      // Decrypt encrypted API key if present
-      if (settings.aiApiKeyEncrypted) {
-        settings.aiApiKey = decryptSecret(settings.aiApiKeyEncrypted)
-        delete settings.aiApiKeyEncrypted
-      } else if (settings.aiApiKey) {
-        // Automatically migrate legacy plain-text key to encrypted format on disk
-        saveSettings(settings)
-      }
-
-      return settings
-    }
-  } catch (e) {
-    console.error('Failed to load settings:', e)
-  }
-  return { theme: 'dark', checkUpdates: true, defaultMode: 'Standard', saveBridgeFile: false }
-}
-
-function saveSettings(settings: any) {
-  try {
-    if (!fs.existsSync(settingsDir)) {
-      fs.mkdirSync(settingsDir, { recursive: true })
-    }
-
-    let existingOnDisk: any = {}
-    if (fs.existsSync(settingsFile)) {
-      try {
-        existingOnDisk = JSON.parse(fs.readFileSync(settingsFile, 'utf-8'))
-      } catch {}
-    }
-
-    const toSave = { ...existingOnDisk, ...settings }
-
-    // Encrypt sensitive API key using OS DPAPI before writing to disk
-    if (toSave.aiApiKey) {
-      const encrypted = encryptSecret(toSave.aiApiKey)
-      if (encrypted !== null) {
-        toSave.aiApiKeyEncrypted = encrypted
-      }
-      delete toSave.aiApiKey // Never persist plain-text key to disk JSON
-    }
-
-    fs.writeFileSync(settingsFile, JSON.stringify(toSave, null, 2), 'utf-8')
-    return true
-  } catch (e) {
-    console.error('Failed to save settings:', e)
+    const parsed = new URL(rawUrl)
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:'
+  } catch {
     return false
   }
 }
@@ -212,15 +183,6 @@ function createWindow(): void {
     mainWindow?.show()
   })
 
-  const isAllowedExternalUrl = (rawUrl: string): boolean => {
-    try {
-      const parsed = new URL(rawUrl)
-      return parsed.protocol === 'https:' || parsed.protocol === 'http:'
-    } catch {
-      return false
-    }
-  }
-
   mainWindow.webContents.setWindowOpenHandler((details) => {
     if (isAllowedExternalUrl(details.url)) {
       shell.openExternal(details.url)
@@ -257,6 +219,7 @@ function createWindow(): void {
 }
 
 app.whenReady().then(() => {
+  if (!hasSingleInstanceLock) return
   if (process.platform === 'win32') {
     app.setAppUserModelId('com.subtitlesync.studio')
   }
@@ -297,44 +260,28 @@ app.whenReady().then(() => {
 
       for (const raw of paths) {
         const clean = cleanPathString(raw)
-        const fileName = getFileName(clean)
-        const extension = getFileExtension(clean)
-        const category = classifyFileType(clean)
+        // Every early exit is "not valid": only the fields that differ are set below
+        const base: FileValidationItem = {
+          rawPath: String(raw || ''),
+          cleanPath: clean,
+          fileName: clean ? getFileName(clean) : '',
+          extension: clean ? getFileExtension(clean) : '',
+          exists: false,
+          isFile: false,
+          isDirectory: false,
+          sizeBytes: 0,
+          isEmpty: true,
+          category: clean ? classifyFileType(clean) : 'other',
+          isValid: false
+        }
+        const { fileName } = base
 
         if (!clean) {
-          results.push({
-            rawPath: String(raw || ''),
-            cleanPath: '',
-            fileName: '',
-            extension: '',
-            exists: false,
-            isFile: false,
-            isDirectory: false,
-            sizeBytes: 0,
-            isEmpty: true,
-            category: 'other',
-            isValid: false,
-            errorMessage: 'Empty or invalid file path'
-          })
+          results.push({ ...base, errorMessage: 'Empty or invalid file path' })
           continue
         }
-
-        const exists = fs.existsSync(clean)
-        if (!exists) {
-          results.push({
-            rawPath: String(raw),
-            cleanPath: clean,
-            fileName,
-            extension,
-            exists: false,
-            isFile: false,
-            isDirectory: false,
-            sizeBytes: 0,
-            isEmpty: true,
-            category,
-            isValid: false,
-            errorMessage: `File does not exist: "${fileName}"`
-          })
+        if (!fs.existsSync(clean)) {
+          results.push({ ...base, errorMessage: `File does not exist: "${fileName}"` })
           continue
         }
 
@@ -367,58 +314,35 @@ app.whenReady().then(() => {
             }
           }
         } catch (e: any) {
-          results.push({
-            rawPath: String(raw),
-            cleanPath: clean,
-            fileName,
-            extension,
-            exists: true,
-            isFile: false,
-            isDirectory: false,
-            sizeBytes: 0,
-            isEmpty: true,
-            category,
-            isValid: false,
-            errorMessage: `Cannot access "${fileName}": ${e?.message || 'Access error'}`
-          })
+          results.push({ ...base, exists: true, errorMessage: `Cannot access "${fileName}": ${e?.message || 'Access error'}` })
           continue
         }
 
         const isEmpty = isFile && sizeBytes === 0
-        let isValid = true
         let errorMessage: string | undefined
 
         if (isDirectory) {
           if (expected === 'video') {
-            isValid = false
             errorMessage = getUnsupportedFileMessage(clean, 'video', { isDirectory: true })
           } else if (expected === 'subtitle' && (!directorySubtitles || directorySubtitles.length === 0)) {
-            isValid = false
             errorMessage = getUnsupportedFileMessage(clean, 'subtitle', { isDirectory: true })
           }
         } else if (isEmpty) {
-          isValid = false
           errorMessage = getUnsupportedFileMessage(clean, expected === 'subtitle' ? 'subtitle' : 'video', { isEmpty: true })
         } else if (expected === 'video' && !isVideoFile(clean)) {
-          isValid = false
           errorMessage = getUnsupportedFileMessage(clean, 'video')
         } else if (expected === 'subtitle' && !isSubtitleFile(clean)) {
-          isValid = false
           errorMessage = getUnsupportedFileMessage(clean, 'subtitle')
         }
 
         results.push({
-          rawPath: String(raw),
-          cleanPath: clean,
-          fileName,
-          extension,
+          ...base,
           exists: true,
           isFile,
           isDirectory,
           sizeBytes,
           isEmpty,
-          category,
-          isValid,
+          isValid: !errorMessage,
           errorMessage,
           directorySubtitles
         })
@@ -467,32 +391,39 @@ app.whenReady().then(() => {
     return cleanPathString(res.filePaths[0])
   })
 
-  // IPC: Batch Folder Scanner (scans directory recursively for videos and subtitles)
-  ipcMain.handle('batch:scanFolder', async (_event, rawFolderPath: string) => {
+  // IPC: Batch Folder Scanner (videos and subtitles). A dropped folder is scanned 5 levels deep; looking for
+  // subtitles next to a video passes recursive=false (folder + one level, e.g. a Subs/ folder) so a video in
+  // e.g. Downloads does not walk the whole tree.
+  // Async fs so a big folder cannot freeze the app while it is scanned.
+  ipcMain.handle('batch:scanFolder', async (_event, rawFolderPath: string, options?: { recursive?: boolean }) => {
     const folderPath = cleanPathString(rawFolderPath)
     if (!folderPath || !fs.existsSync(folderPath)) return { videos: [], subtitles: [] }
 
     const videos: string[] = []
     const subtitles: string[] = []
+    const maxDepth = options?.recursive === false ? 1 : 5
 
-    const scanDir = (dir: string, depth = 0) => {
-      if (depth > 5) return
+    const scanDir = async (dir: string, depth = 0): Promise<void> => {
+      if (depth > maxDepth) return
       try {
-        const entries = fs.readdirSync(dir, { withFileTypes: true })
+        const entries = await fs.promises.readdir(dir, { withFileTypes: true })
         for (const entry of entries) {
           const fullPath = cleanPathString(join(dir, entry.name))
           if (entry.isDirectory()) {
-            scanDir(fullPath, depth + 1)
+            await scanDir(fullPath, depth + 1)
           } else if (entry.isFile()) {
+            const isVideo = isVideoFile(entry.name)
+            const isSub = !isVideo && isSubtitleFile(entry.name)
+            if (!isVideo && !isSub) continue
             try {
-              const stat = fs.statSync(fullPath)
+              const stat = await fs.promises.stat(fullPath)
               if (stat.size <= 0) continue
             } catch {
               continue
             }
-            if (isVideoFile(entry.name)) {
+            if (isVideo) {
               videos.push(fullPath)
-            } else if (isSubtitleFile(entry.name)) {
+            } else {
               subtitles.push(fullPath)
             }
           }
@@ -502,7 +433,7 @@ app.whenReady().then(() => {
       }
     }
 
-    scanDir(folderPath)
+    await scanDir(folderPath)
     return { videos, subtitles }
   })
 
@@ -556,14 +487,9 @@ app.whenReady().then(() => {
   })
 
   ipcMain.handle('shell:openExternal', async (_event, url: string) => {
-    try {
-      const parsed = new URL(url)
-      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-        shell.openExternal(url)
-        return true
-      }
-    } catch {}
-    return false
+    if (!isAllowedExternalUrl(url)) return false
+    shell.openExternal(url)
+    return true
   })
 
   // IPC: Settings
@@ -616,22 +542,11 @@ app.whenReady().then(() => {
   ) => Promise<{ success: boolean; models: Array<{ id: string; name: string; description?: string }>; error?: string }>
 
   const fetchGeminiModels: ModelFetcher = async (cleanKey) => {
-    const url = getGeminiVerifyUrl()
-    const res = await fetch(url, {
-      headers: { 'x-goog-api-key': cleanKey }
-    })
+    const res = await fetchGeminiModelList(cleanKey)
     if (!res.ok) {
-      const errJson = await res.json().catch(() => null)
-      const errMsg = errJson?.error?.message || `HTTP ${res.status}`
-      return { success: false, models: [], error: errMsg }
+      return { success: false, models: [], error: res.error }
     }
-    const data = await res.json()
-    const rawList = Array.isArray(data?.models) ? data.models : []
-
-    const supported = rawList.filter((m: any) => {
-      const methods = Array.isArray(m?.supportedGenerationMethods) ? m.supportedGenerationMethods : []
-      return methods.includes('generateContent')
-    })
+    const supported = res.models
     const rawIds = supported.map((m: any) => (m.name || '').replace(/^models\//, ''))
     const orderedChain = buildDynamicGeminiChain(rawIds)
     updateGeminiModelCache(cleanKey, orderedChain)
@@ -658,20 +573,11 @@ app.whenReady().then(() => {
   }
 
   const fetchOpenAiModels: ModelFetcher = async (cleanKey) => {
-    const url = EXTERNAL_LINKS.OPENAI_MODELS_API
-    const res = await fetch(url, {
-      headers: { Authorization: `Bearer ${cleanKey}` }
-    })
+    const res = await fetchOpenAiModelIds(cleanKey)
     if (!res.ok) {
-      const errJson = await res.json().catch(() => null)
-      const errMsg = errJson?.error?.message || `HTTP ${res.status}`
-      return { success: false, models: [], error: errMsg }
+      return { success: false, models: [], error: res.error }
     }
-    const data = await res.json()
-    const rawList = Array.isArray(data?.data) ? data.data : []
-    const rawIds = rawList.map((m: any) => m.id || '')
-
-    const orderedChain = buildDynamicOpenAiChain(rawIds)
+    const orderedChain = buildDynamicOpenAiChain(res.ids)
     const formatted = orderedChain.map((id) => ({
       id,
       name: id,
@@ -681,10 +587,6 @@ app.whenReady().then(() => {
     return { success: true, models: formatted }
   }
 
-  /**
-   * Extensible Model Fetchers Registry
-   * To add a new provider in the future, simply add its fetcher function here.
-   */
   const AI_MODEL_FETCHERS: Record<AiProviderId, ModelFetcher> = {
     gemini: fetchGeminiModels,
     openai: fetchOpenAiModels
@@ -728,14 +630,9 @@ app.whenReady().then(() => {
         message: `${providerMeta.name} API Key is valid and active (${result.models.length} models detected)!`,
         models: result.models
       }
-    } else {
-      const friendlyErr = formatUserFriendlyError(result.error)
-      return {
-        valid: false,
-        message: friendlyErr,
-        models: []
-      }
     }
+    // Provider errors (e.g. Gemini's own error text) arrive raw here, so they still need formatting
+    return { valid: false, message: formatUserFriendlyError(result.error), models: [] }
   })
 
   // IPC: Fetch Available AI Models
@@ -771,7 +668,7 @@ app.whenReady().then(() => {
       if (!subPath || !fs.existsSync(subPath)) return null
       const stat = fs.statSync(subPath)
       if (!stat.isFile() || stat.size === 0) return null
-      const content = readSubtitleFile(subPath)
+      const content = assToSrtText(readSubtitleFile(subPath))
       const cues = parseSrt(content)
       const details = getSubtitleSyncDetails(subPath, cues, content)
       return {
@@ -793,7 +690,7 @@ app.whenReady().then(() => {
       const videoPath = cleanPathString(rawVideoPath)
       const subPath = cleanPathString(rawSubPath)
       const probeRes = await probeVideoFile(videoPath)
-      const content = readSubtitleFile(subPath)
+      const content = assToSrtText(readSubtitleFile(subPath))
       const cues = parseSrt(content)
       return analyzeRecommendation(
         probeRes.details,
@@ -816,7 +713,6 @@ app.whenReady().then(() => {
   ipcMain.handle('engine:startSync', async (event, params: {
     video: string
     sub: string
-    out: string
     mode: SyncMode
     trackIndex?: number | null
     subFps?: number | null
@@ -825,15 +721,9 @@ app.whenReady().then(() => {
     referenceSubPath?: string | null
     skipIntroRecap?: boolean
   }) => {
-    if (activeSyncEngine) {
-      activeSyncEngine.cancel()
-    }
-
-    params.video = cleanPathString(params.video)
-    params.sub = cleanPathString(params.sub)
-    params.out = cleanPathString(params.out)
-    if (params.referenceSubPath) {
-      params.referenceSubPath = cleanPathString(params.referenceSubPath)
+    // Never stop a running sync (e.g. a batch) because another view started one
+    if (activeSyncEngine && !activeSyncEngine.isCancelled()) {
+      return { success: false, error: 'Another synchronization is already running. Wait for it to finish or cancel it first.' }
     }
 
     const logCb = (line: string) => {
@@ -846,108 +736,135 @@ app.whenReady().then(() => {
       event.sender.send('sync:event', { type: 'progress', percent, message, job: 'sync' })
     }
 
-    const usingExternalRef = params.referenceType === 'external-sub' && Boolean(params.referenceSubPath)
-    if (!usingExternalRef && (!params.video || !fs.existsSync(params.video))) {
-      logCb(`[ERROR] Video file does not exist or cannot be accessed: "${params.video}"`)
-      statusCb('Failed: Video file not found')
-      event.sender.send('sync:event', {
-        type: 'done',
-        success: false,
-        score: null
-      })
-      return { success: false, error: 'Video file not found' }
-    }
-
-    if (!params.sub || !fs.existsSync(params.sub)) {
-      logCb(`[ERROR] Subtitle file does not exist or cannot be accessed: "${params.sub}"`)
-      statusCb('Failed: Subtitle file not found')
-      event.sender.send('sync:event', {
-        type: 'done',
-        success: false,
-        score: null
-      })
-      return { success: false, error: 'Subtitle file not found' }
-    }
-
-    let resolvedRefSubPath: string | null = null
-    let tempExtractedRefPath: string | null = null
-
-    if (params.referenceType === 'external-sub') {
-      if (!params.referenceSubPath || !fs.existsSync(params.referenceSubPath)) {
-        logCb(`[ERROR] Reference subtitle file not found: "${params.referenceSubPath || ''}"`)
-        statusCb('Failed: Reference subtitle file not found')
-        event.sender.send('sync:event', { type: 'done', success: false, score: null })
-        return { success: false, error: 'Reference subtitle file not found' }
-      }
-      resolvedRefSubPath = params.referenceSubPath
-      logCb(`[REFERENCE] Using external reference subtitle: "${resolvedRefSubPath}"`)
-    } else if (
-      params.referenceType === 'embedded-sub' &&
-      params.referenceSubTrackIndex !== undefined &&
-      params.referenceSubTrackIndex !== null
-    ) {
-      statusCb('Extracting embedded reference subtitle track...')
-      progressCb(2, 'Extracting embedded reference subtitle track...')
-      const probeRes = await probeVideoFile(params.video)
-      const track = probeRes.subtitleTracks.find((t) => t.index === params.referenceSubTrackIndex)
-      if (!track || !track.isText) {
-        logCb(`[ERROR] Embedded subtitle track #${params.referenceSubTrackIndex} not found or not text-based.`)
-        statusCb('Failed: Embedded reference subtitle unavailable')
-        event.sender.send('sync:event', { type: 'done', success: false, score: null })
-        return { success: false, error: 'Embedded reference subtitle track unavailable' }
-      }
-      const extractRes = await extractSingleSubtitleTrack(
-        { videoPath: params.video, track, cleanTags: true, isTemporary: true },
-        logCb
-      )
-      if (!extractRes.success || !extractRes.outputPath || !fs.existsSync(extractRes.outputPath)) {
-        logCb(`[ERROR] Failed to extract embedded reference subtitle: ${extractRes.error || 'Unknown error'}`)
-        statusCb('Failed: Could not extract reference subtitle')
-        event.sender.send('sync:event', { type: 'done', success: false, score: null })
-        return { success: false, error: extractRes.error || 'Failed to extract reference subtitle' }
-      }
-      tempExtractedRefPath = extractRes.outputPath
-      resolvedRefSubPath = extractRes.outputPath
-      logCb(`[REFERENCE] Extracted embedded subtitle track #${track.index} (${track.language}) for .srt -> .srt alignment.`)
-    }
-
-    let tempTrimmedSubPath: string | null = null
-
-    let effectiveSubPath = params.sub
-    if (params.skipIntroRecap && params.sub.toLowerCase().endsWith('.srt')) {
-      try {
-        const rawSub = readSubtitleFile(params.sub)
-        const detectedRecap = detectLeadingRecap(parseSrt(rawSub))
-        if (detectedRecap) {
-          const candidateTrimmed = join(app.getPath('temp'), `subsync_norecap_${Date.now()}.srt`)
-          if (createRecapTrimmedSrt(params.sub, candidateTrimmed, detectedRecap.cueCount)) {
-            tempTrimmedSubPath = candidateTrimmed
-            effectiveSubPath = candidateTrimmed
-            logCb(`[RECAP] Skipped leading intro recap (Cues 1-${detectedRecap.cueCount}, ends ${detectedRecap.endTimeStr}) per user option.`)
-          }
-        }
-      } catch {}
-    }
-
-    // Auto-increment (1), (2), etc. if output file already exists
-    const finalOutPath = getUniqueFilePath(
-      buildSyncedSubtitlePath(
-        params.sub,
-        params.mode,
-        Boolean(tempTrimmedSubPath),
-        params.referenceType
-      )
-    )
+    // Registered before any await, so Cancel works during reference extraction and a second start is refused
     const currentEngine = new SyncEngine(logCb, statusCb, progressCb)
     activeSyncEngine = currentEngine
-    const engineParams = {
-      ...params,
-      out: finalOutPath,
-      sub: effectiveSubPath,
-      referenceSubPath: resolvedRefSubPath
+    let tempExtractedRefPath: string | null = null
+    let tempTrimmedSubPath: string | null = null
+
+    const fail = (log: string, status: string, error: string) => {
+      logCb(`[ERROR] ${log}`)
+      statusCb(`Failed: ${status}`)
+      event.sender.send('sync:event', { type: 'done', success: false, score: null })
+      return { success: false, error }
     }
 
     try {
+      params.video = cleanPathString(params.video)
+      params.sub = cleanPathString(params.sub)
+      if (params.referenceSubPath) {
+        params.referenceSubPath = cleanPathString(params.referenceSubPath)
+      }
+
+      const usingExternalRef = params.referenceType === 'external-sub' && Boolean(params.referenceSubPath)
+      if (!usingExternalRef && (!params.video || !fs.existsSync(params.video))) {
+        return fail(`Video file does not exist or cannot be accessed: "${params.video}"`, 'Video file not found', 'Video file not found')
+      }
+
+      // ffsubsync runs ffmpeg with no format restriction, so refuse manifests before it sees them
+      if (!usingExternalRef) {
+        let supported: boolean
+        try {
+          supported = await isSupportedContainer(params.video)
+        } catch (e: any) {
+          return fail(`Could not check the video: ${e.message}`, 'Could not check the video', `Could not check the video: ${e.message}`)
+        }
+        if (!supported) {
+          return fail(`Not a supported video file: "${params.video}"`, 'Unsupported video file', 'Unsupported video file')
+        }
+      }
+      if (currentEngine.isCancelled()) {
+        return { success: false, cancelled: true }
+      }
+
+      if (!params.sub || !fs.existsSync(params.sub)) {
+        return fail(`Subtitle file does not exist or cannot be accessed: "${params.sub}"`, 'Subtitle file not found', 'Subtitle file not found')
+      }
+
+      let resolvedRefSubPath: string | null = null
+
+      if (params.referenceType === 'external-sub') {
+        if (!params.referenceSubPath || !fs.existsSync(params.referenceSubPath)) {
+          const msg = 'Reference subtitle file not found'
+          return fail(`${msg}: "${params.referenceSubPath || ''}"`, msg, msg)
+        }
+        resolvedRefSubPath = params.referenceSubPath
+        logCb(`[REFERENCE] Using external reference subtitle: "${resolvedRefSubPath}"`)
+      } else if (
+        params.referenceType === 'embedded-sub' &&
+        params.referenceSubTrackIndex !== undefined &&
+        params.referenceSubTrackIndex !== null
+      ) {
+        statusCb('Extracting embedded reference subtitle track...')
+        progressCb(2, 'Extracting embedded reference subtitle track...')
+        const probeRes = await probeVideoFile(params.video)
+        const track = probeRes.subtitleTracks.find((t) => t.index === params.referenceSubTrackIndex)
+        if (!track || !track.isText) {
+          return fail(
+            `Embedded subtitle track #${params.referenceSubTrackIndex} not found or not text-based.`,
+            'Embedded reference subtitle unavailable',
+            'Embedded reference subtitle track unavailable'
+          )
+        }
+        const extractRes = await runExclusiveExtraction(
+          { success: false, error: EXTRACTION_BUSY } as Awaited<ReturnType<typeof extractSingleSubtitleTrack>>,
+          async () => {
+            syncOwnsExtraction = true
+            try {
+              return await extractSingleSubtitleTrack({ videoPath: params.video, track, cleanTags: true, isTemporary: true }, logCb)
+            } finally {
+              syncOwnsExtraction = false
+            }
+          }
+        )
+        // Set before the cancel check so the finally block deletes a finished temp file
+        if (extractRes.outputPath) tempExtractedRefPath = extractRes.outputPath
+        if (currentEngine.isCancelled()) {
+          return { success: false, cancelled: true }
+        }
+        if (!extractRes.success || !extractRes.outputPath || !fs.existsSync(extractRes.outputPath)) {
+          return fail(
+            `Failed to extract embedded reference subtitle: ${extractRes.error || 'Unknown error'}`,
+            'Could not extract reference subtitle',
+            extractRes.error || 'Failed to extract reference subtitle'
+          )
+        }
+        resolvedRefSubPath = extractRes.outputPath
+        logCb(`[REFERENCE] Extracted embedded subtitle track #${track.index} (${track.language}) for .srt -> .srt alignment.`)
+      }
+
+      let effectiveSubPath = params.sub
+      if (params.skipIntroRecap && params.sub.toLowerCase().endsWith('.srt')) {
+        try {
+          const rawSub = readSubtitleFile(params.sub)
+          const detectedRecap = detectLeadingRecap(parseSrt(rawSub))
+          if (detectedRecap) {
+            const candidateTrimmed = join(app.getPath('temp'), `subsync_norecap_${Date.now()}.srt`)
+            if (createRecapTrimmedSrt(params.sub, candidateTrimmed, detectedRecap.cueCount)) {
+              tempTrimmedSubPath = candidateTrimmed
+              effectiveSubPath = candidateTrimmed
+              logCb(`[RECAP] Skipped leading intro recap (Cues 1-${detectedRecap.cueCount}, ends ${detectedRecap.endTimeStr}) per user option.`)
+            }
+          }
+        } catch {}
+      }
+
+      // Auto-increment (1), (2), etc. if output file already exists
+      const finalOutPath = getUniqueFilePath(
+        buildSyncedSubtitlePath(
+          params.sub,
+          params.mode,
+          Boolean(tempTrimmedSubPath),
+          params.referenceType
+        )
+      )
+      const engineParams = {
+        ...params,
+        out: finalOutPath,
+        sub: effectiveSubPath,
+        referenceSubPath: resolvedRefSubPath
+      }
+
       let result: { success: boolean; score: number | null }
       if (params.mode === 'Smart') {
         result = await currentEngine.runSmart(engineParams)
@@ -957,14 +874,11 @@ app.whenReady().then(() => {
         result = await currentEngine.runStandard(engineParams)
       }
 
-      if (currentEngine.isCancelled() || (activeSyncEngine && activeSyncEngine.isCancelled())) {
+      if (currentEngine.isCancelled()) {
         if (finalOutPath && fs.existsSync(finalOutPath)) {
           try {
             fs.unlinkSync(finalOutPath)
           } catch (e) {}
-        }
-        if (activeSyncEngine === currentEngine) {
-          activeSyncEngine = null
         }
         return { success: false, cancelled: true }
       }
@@ -983,9 +897,6 @@ app.whenReady().then(() => {
           score: result.score,
           output: finalOutPath
         })
-        if (activeSyncEngine === currentEngine) {
-          activeSyncEngine = null
-        }
         return { success: true, out: finalOutPath }
       } else {
         if (finalOutPath && fs.existsSync(finalOutPath) && fs.statSync(finalOutPath).size === 0) {
@@ -998,9 +909,6 @@ app.whenReady().then(() => {
           success: false,
           score: null
         })
-        if (activeSyncEngine === currentEngine) {
-          activeSyncEngine = null
-        }
         return {
           success: false,
           error: 'Output subtitle file was not generated or contains no valid subtitle cues.'
@@ -1008,11 +916,11 @@ app.whenReady().then(() => {
       }
     } catch (e: any) {
       event.sender.send('sync:event', { type: 'error', message: e.message })
+      return { success: false }
+    } finally {
       if (activeSyncEngine === currentEngine) {
         activeSyncEngine = null
       }
-      return { success: false }
-    } finally {
       if (tempExtractedRefPath && fs.existsSync(tempExtractedRefPath)) {
         try {
           fs.unlinkSync(tempExtractedRefPath)
@@ -1030,6 +938,7 @@ app.whenReady().then(() => {
   ipcMain.handle('engine:cancelSync', () => {
     if (activeSyncEngine) {
       activeSyncEngine.cancel()
+      if (syncOwnsExtraction) cancelExtraction()
       return true
     }
     return false
@@ -1081,6 +990,12 @@ app.whenReady().then(() => {
       }
     }
     const job = (params?.sourceType === 'subtitle' || (!params?.video && params?.sourceSubPath)) ? 'translate' : 'generate'
+    // The generator keeps one cancel flag and temp-file list per job kind: a second run of the same kind would reset the first
+    if (runningGeneratorJobs.has(job)) {
+      const what = job === 'translate' ? 'translation' : 'subtitle generation'
+      return { success: false, message: `Another ${what} is already running. Wait for it to finish or cancel it first.` }
+    }
+    runningGeneratorJobs.add(job)
     try {
       const result = await executeSubtitleGeneration(params, (data) => {
         event.sender.send('sync:event', { ...data, job })
@@ -1088,6 +1003,8 @@ app.whenReady().then(() => {
       return result
     } catch (e: any) {
       return { success: false, message: e.message }
+    } finally {
+      runningGeneratorJobs.delete(job)
     }
   })
 
@@ -1106,7 +1023,18 @@ app.whenReady().then(() => {
     const logCb = (line: string) => {
       event.sender.send('extractor:event', { type: 'log', message: line })
     }
-    return extractSingleSubtitleTrack(params, logCb)
+    const track = params?.track
+    return runExclusiveExtraction(
+      {
+        success: false,
+        trackIndex: track?.index ?? -1,
+        streamIndex: track?.streamIndex ?? -1,
+        language: track?.language ?? '',
+        title: track?.title ?? '',
+        error: EXTRACTION_BUSY
+      },
+      () => extractSingleSubtitleTrack(params, logCb)
+    )
   })
 
   ipcMain.handle('extractor:extractMultiple', async (event, params) => {
@@ -1120,7 +1048,15 @@ app.whenReady().then(() => {
     const logCb = (line: string) => {
       event.sender.send('extractor:event', { type: 'log', message: line })
     }
-    return extractMultipleSubtitleTracks(params, progressCb, logCb)
+    return runExclusiveExtraction(
+      {
+        success: false,
+        extracted: [],
+        failed: [{ success: false, trackIndex: -1, streamIndex: -1, language: '', title: '', error: EXTRACTION_BUSY }],
+        totalProcessed: 0
+      },
+      () => extractMultipleSubtitleTracks(params, progressCb, logCb)
+    )
   })
 
   ipcMain.handle('extractor:cancel', () => {
@@ -1191,12 +1127,21 @@ app.whenReady().then(() => {
     return true
   })
 
+  // Kill running jobs on quit, so their temp audio is not left behind
+  app.on('will-quit', () => {
+    activeSyncEngine?.cancel()
+    cancelSubtitleGeneration()
+    cancelExtraction()
+  })
+
   createWindow()
 
   app.on('activate', function () {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
   })
 })
+
+app.on('will-quit', removeCreatedTempFiles)
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') {

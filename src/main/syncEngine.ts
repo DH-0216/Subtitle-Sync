@@ -6,8 +6,25 @@ import { spawn, ChildProcess } from 'child_process'
 import * as fs from 'fs'
 import * as os from 'os'
 import { join, dirname } from 'path'
-import { getFfsubsyncPath, getFfmpegPath, killProcessTree, probeVideoFile } from './media'
-import { sanitizeOutputSrt, parseSrt, writeSrt, tagSrtCuesForSplit, repairSplitOutputWithTags, readSubtitleFile } from './srtTools'
+import { MAX_WAV_BYTES } from './limits'
+import { getFfsubsyncPath, getFfmpegPath, killProcessTree, probeVideoFile, INPUT_FORMAT_ARGS } from './media'
+import {
+  pathTaken,
+  sanitizeOutputSrt,
+  parseSrt,
+  writeSrt,
+  tagSrtCuesForSplit,
+  repairSplitOutputWithTags,
+  hasSteadySegmentOffsets,
+  isNonDialogueCue,
+  readSubtitleFile,
+  assToSrtText,
+  splitEdgeBanners,
+  reattachEdgeBanners,
+  isRecapKeywordText,
+  isStyledRecapCue,
+  SrtCue
+} from './srtTools'
 import type { SyncMode } from '@shared/syncModes'
 
 export interface SyncOptions {
@@ -24,14 +41,37 @@ export type LogCallback = (line: string) => void
 export type StatusCallback = (status: string) => void
 export type ProgressCallback = (percent: number, message?: string) => void
 
-const SCORE_REGEX = /score\D{0,6}(-?\d+(?:\.\d+)?)/i
+export const SCORE_REGEX = /score\D{0,6}(-?\d+(?:\.\d+)?)/i
 const PERCENT_REGEX = /(?:^|\D)(\d{1,3})%(?:\D|$)/
-const OFFSET_SEC_REGEX = /offset\s+seconds:\s*(-?\d+(?:\.\d+)?)/i
-const SPLIT_SEG_REGEX = /(\d+)\s+cue\(s\)\s+offset\s+(-?\d+(?:\.\d+)?)s/i
+export const OFFSET_SEC_REGEX = /offset\s+seconds:\s*(-?\d+(?:\.\d+)?)/i
+export const SPLIT_SEG_REGEX = /(\d+)\s+cue\(s\)\s+offset\s+(-?\d+(?:\.\d+)?)s/i
 
 export interface SplitSegmentInfo {
   cues: number
   offsetSec: number
+}
+
+/**
+ * Next, wider Pass 2 search window when a big scene (>= 25 cues) hit the current window's edge:
+ * 1.5x the first window, then ±900s. Jumping straight to ±900s lets ffsubsync re-scale speed.
+ */
+export function nextPass2Window(currentMaxSec: number, firstMaxSec: number, segments: SplitSegmentInfo[]): number | null {
+  if (currentMaxSec >= 900) return null
+  if (!segments.some((seg) => seg.cues >= 25 && Math.abs(seg.offsetSec) >= currentMaxSec - 5)) return null
+  const step = Math.min(900, Math.round(firstMaxSec * 1.5))
+  return currentMaxSec < step ? step : 900
+}
+
+/** True when `shifted` is `orig` re-timed at a different speed (e.g. 23.976 -> 25 fps), not only offset. */
+export function isSpeedScaled(orig: SrtCue[], shifted: SrtCue[]): boolean {
+  if (shifted.length < 2 || orig.length < shifted.length) return false
+  // Pass 1 may drop cues (start < 0), so pair its first/last cue with the original cue of the same text
+  const first = orig.findIndex((c) => c.text.trim() === shifted[0].text.trim())
+  const last = orig[orig.length - 1]
+  if (first < 0 || last.text.trim() !== shifted[shifted.length - 1].text.trim()) return false
+  const origSpan = last.startMs - orig[first].startMs
+  const shiftedSpan = shifted[shifted.length - 1].startMs - shifted[0].startMs
+  return origSpan > 60_000 && Math.abs(shiftedSpan / origSpan - 1) > 0.002
 }
 
 export class SyncEngine {
@@ -46,6 +86,8 @@ export class SyncEngine {
     private onProgress: ProgressCallback = () => {}
   ) {}
 
+  private tempDir: string | null = null
+
   public cancel(): void {
     this.cancelled = true
     const proc = this.currentProc
@@ -57,6 +99,11 @@ export class SyncEngine {
       const res = this.pendingPassResolve
       this.pendingPassResolve = null
       res({ code: -1, score: null, offsetSec: null, splitSegments: [] })
+    }
+    if (this.tempDir) {
+      try {
+        fs.rmSync(this.tempDir, { recursive: true, force: true })
+      } catch (e) {}
     }
     // Delete any partial output file if it was created on disk
     if (this.currentOut && fs.existsSync(this.currentOut)) {
@@ -103,7 +150,8 @@ export class SyncEngine {
         process.env.PATH || ''
       ].filter(Boolean).join(process.platform === 'win32' ? ';' : ':')
 
-      const args = this.buildArgs(video, sub, out, extra)
+      // --ffmpeg-path keeps ffsubsync from searching PATH for ffmpeg/ffprobe
+      const args = this.buildArgs(video, sub, out, ffmpegDir === '.' ? extra : [...extra, '--ffmpeg-path', ffmpegDir])
 
       const proc = spawn(ffsubsync, args, {
         windowsHide: true,
@@ -111,6 +159,8 @@ export class SyncEngine {
         env: {
           ...process.env,
           PYTHONIOENCODING: 'utf-8',
+          // ffsubsync's log wraps at 80 columns by default, which can split "score: 123" over two lines
+          COLUMNS: '1000',
           PATH: augmentedPath
         }
       })
@@ -121,12 +171,19 @@ export class SyncEngine {
       let estimatedProgress = 10
       const splitSegments: SplitSegmentInfo[] = []
 
-      const handleOutputChunk = (d: Buffer) => {
+      // A line can arrive split across two chunks; keep the unfinished tail per stream until its newline arrives
+      const pendingTail = new Map<NodeJS.ReadableStream, string>()
+      const handleOutputChunk = (stream: NodeJS.ReadableStream, d: Buffer | null) => {
+        const isFinal = d === null
+        const text = (pendingTail.get(stream) || '') + (d ? d.toString('utf-8') : '')
+        const lines = text.split(/\r?\n|\r/)
+        pendingTail.set(stream, isFinal ? '' : lines.pop() || '')
         if (this.cancelled) return
-        const text = d.toString('utf-8')
-        for (const line of text.split(/\r?\n/)) {
+        for (const line of lines) {
           const trimmed = line.trim()
           if (!trimmed) continue
+          // The app ships no ffprobe, so ffsubsync's two warnings about it are expected noise
+          if (/ffprobe unavailable|WARNING\s+\[WinError 2\].*speech_transformers/.test(trimmed)) continue
           this.onLog(trimmed)
 
           // Parse explicit percentage if present (monotonic only)
@@ -180,12 +237,17 @@ export class SyncEngine {
         }
       }
 
-      proc.stdout?.on('data', handleOutputChunk)
-      proc.stderr?.on('data', handleOutputChunk)
+      for (const stream of [proc.stdout, proc.stderr]) {
+        stream?.on('data', (d: Buffer) => handleOutputChunk(stream, d))
+      }
 
       proc.on('close', (code, signal) => {
         if (this.currentProc === proc) {
           this.currentProc = null
+        }
+        // Flush any last line that had no trailing newline
+        for (const stream of [proc.stdout, proc.stderr]) {
+          if (stream) handleOutputChunk(stream, null)
         }
         if (this.pendingPassResolve === resolve) {
           this.pendingPassResolve = null
@@ -284,18 +346,28 @@ export class SyncEngine {
     }
 
     const tempDir = fs.mkdtempSync(join(os.tmpdir(), 'subsync_smart_'))
+    this.tempDir = tempDir
     const passes = options.referenceSubPath
       ? [
-          { name: 'Base search', flags: [] },
-          { name: 'Wide search (±15m)', flags: ['--max-offset-seconds', '900'] },
-          { name: 'Speed drift correction (--gss)', flags: ['--gss'] }
+          { name: 'Base search', flags: [] as string[], reuseSpeech: false },
+          { name: 'Wide search (±15m)', flags: ['--max-offset-seconds', '900'], reuseSpeech: false },
+          { name: 'Speed drift correction (--gss)', flags: ['--gss'], reuseSpeech: false }
         ]
       : [
-          { name: 'Base search', flags: [] },
-          { name: 'Wide search (±15m)', flags: ['--max-offset-seconds', '900'] },
-          { name: 'Speed drift correction (--gss)', flags: ['--gss'] },
-          { name: 'Auditok speech detector', flags: ['--vad', 'auditok'] }
+          { name: 'Base search', flags: [] as string[], reuseSpeech: false },
+          { name: 'Wide search (±15m)', flags: ['--max-offset-seconds', '900'], reuseSpeech: true },
+          { name: 'Speed drift correction (--gss)', flags: ['--gss'], reuseSpeech: true },
+          { name: 'Auditok speech detector', flags: ['--vad', 'auditok'], reuseSpeech: false }
         ]
+
+    // The video's speech is detected once: pass 1 saves it (--serialize-speech writes <video name>.npz next to
+    // the video) and the passes using the same detector read that file instead of decoding the movie again.
+    // Skipped if a file with that name already exists, so a user's own file is never overwritten or moved.
+    const videoNpzPath = !options.referenceSubPath && options.video ? options.video.replace(/\.[^./\\]+$/, '') + '.npz' : ''
+    let serializeSpeech = Boolean(videoNpzPath) && !pathTaken(videoNpzPath)
+    const createdVideoNpz = serializeSpeech
+    let speechCachePath: string | null = null
+    const extraWithoutStream = options.subFps ? ['--sub-fps', String(options.subFps)] : []
 
     let bestScore = -Infinity
     let bestFile: string | null = null
@@ -311,18 +383,37 @@ export class SyncEngine {
         this.onLog(`\n--- Pass ${i + 1}/${passes.length}: ${p.name} ---`)
 
         const passOut = join(tempDir, `pass_${i}.srt`)
-        const flags = [...extraBase, ...p.flags]
+        const useCache = p.reuseSpeech && speechCachePath !== null
+        // The cached speech already comes from the chosen audio track, so no --reference-stream with it
+        const flags = useCache ? [...extraWithoutStream, ...p.flags] : [...extraBase, ...p.flags]
+        const passRef = useCache ? (speechCachePath as string) : referenceInput
+        const serializeThisPass = i === 0 && serializeSpeech
+        const onPassProgress = (passPct: number) => {
+          const overallPct = Math.min(98, Math.round(passBasePct + passPct * (passWeight / 100)))
+          this.onProgress(overallPct, `${statusText} - ${overallPct}%`)
+        }
 
-        const res = await this.runSinglePass(
-          referenceInput,
+        let res = await this.runSinglePass(
+          passRef,
           options.sub,
           passOut,
-          flags,
-          (passPct) => {
-            const overallPct = Math.min(98, Math.round(passBasePct + passPct * (passWeight / 100)))
-            this.onProgress(overallPct, `${statusText} - ${overallPct}%`)
-          }
+          serializeThisPass ? [...flags, '--serialize-speech'] : flags,
+          onPassProgress
         )
+        if (serializeThisPass && res.code !== 0 && !this.cancelled) {
+          // Saving the speech file can fail (e.g. read-only folder): run the pass again exactly as before
+          this.onLog('[SMART] Could not cache speech data; running pass 1 again without it.')
+          serializeSpeech = false
+          res = await this.runSinglePass(passRef, options.sub, passOut, flags, onPassProgress)
+        }
+        if (serializeThisPass && fs.existsSync(videoNpzPath)) {
+          try {
+            const cached = join(tempDir, 'speech.npz')
+            fs.copyFileSync(videoNpzPath, cached)
+            fs.unlinkSync(videoNpzPath)
+            speechCachePath = cached
+          } catch {}
+        }
         const currentScore = res.score ?? 0
 
         this.onLog(`Pass ${i + 1} finished with score: ${res.score ?? 'N/A'}`)
@@ -343,6 +434,12 @@ export class SyncEngine {
       try {
         fs.rmSync(tempDir, { recursive: true, force: true })
       } catch (e) {}
+      // Never leave our speech cache file in the user's video folder (e.g. after cancel)
+      if (createdVideoNpz && fs.existsSync(videoNpzPath)) {
+        try {
+          fs.unlinkSync(videoNpzPath)
+        } catch (e) {}
+      }
       if (this.cancelled && fs.existsSync(options.out)) {
         try {
           fs.unlinkSync(options.out)
@@ -372,17 +469,19 @@ export class SyncEngine {
         }
         const ffmpeg = getFfmpegPath()
         const mapStream = trackIndex !== undefined && trackIndex !== null ? `0:a:${trackIndex}` : '0:a:0'
-        const args = ['-y', '-i', video, '-map', mapStream, '-vn', '-ar', '16000']
+        const args = ['-y', ...INPUT_FORMAT_ARGS, '-i', video, '-map', mapStream, '-vn', '-ar', '16000']
         if (useCenterPan) {
           args.push('-af', 'pan=mono|c0=0.7*FC+0.3*FL+0.3*FR')
         } else {
           args.push('-ac', '1')
         }
-        args.push('-f', 'wav', outWavPath)
+        args.push('-fs', String(MAX_WAV_BYTES), '-f', 'wav', outWavPath)
 
         const proc = spawn(ffmpeg, args, {
           windowsHide: true,
-          cwd: dirname(ffmpeg)
+          cwd: dirname(ffmpeg),
+          // Nothing reads the output; an undrained pipe would stall ffmpeg
+          stdio: 'ignore'
         })
         this.currentProc = proc
 
@@ -390,7 +489,9 @@ export class SyncEngine {
           if (this.currentProc === proc) {
             this.currentProc = null
           }
-          resolve(!this.cancelled && code === 0 && fs.existsSync(outWavPath) && fs.statSync(outWavPath).size > 44)
+          const size = code === 0 && fs.existsSync(outWavPath) ? fs.statSync(outWavPath).size : 0
+          // Reaching the cap means the audio was cut off
+          resolve(!this.cancelled && size > 44 && size < MAX_WAV_BYTES)
         })
 
         proc.on('error', () => {
@@ -423,6 +524,7 @@ export class SyncEngine {
     this.onProgress(5, isRefSub ? 'Pass 1/2: Finding global alignment anchor...' : 'Preparing dialogue audio...')
 
     const tempDir = fs.mkdtempSync(join(os.tmpdir(), 'subsync_split_'))
+    this.tempDir = tempDir
     const pass1Out = join(tempDir, 'pass1.srt')
     const pass2In = join(tempDir, 'pass2_in.srt')
     const pass2Out = join(tempDir, 'pass2_out.srt')
@@ -433,6 +535,7 @@ export class SyncEngine {
 
     try {
       let refDurationSec: number | null = null
+      let parsedRefCues: SrtCue[] = []
       let audioRefInput = referenceInput
       let audioRefIsWav = false
       let pass2RefInput = referenceInput
@@ -440,9 +543,9 @@ export class SyncEngine {
 
       if (isRefSub && options.referenceSubPath && fs.existsSync(options.referenceSubPath)) {
         try {
-          const refCues = parseSrt(readSubtitleFile(options.referenceSubPath))
-          if (refCues.length > 0) {
-            refDurationSec = refCues[refCues.length - 1].endMs / 1000
+          parsedRefCues = parseSrt(assToSrtText(readSubtitleFile(options.referenceSubPath)))
+          if (parsedRefCues.length > 0) {
+            refDurationSec = parsedRefCues[parsedRefCues.length - 1].endMs / 1000
           }
         } catch {}
       } else if (!isRefSub && options.video) {
@@ -485,13 +588,36 @@ export class SyncEngine {
         return extra
       }
 
+      // Isolate leading/trailing non-dialogue credit/title banners so long banners (e.g. 30s-200s)
+      // do not skew Pass 1 framerate/offset or Pass 2 scene cuts.
+      let rawInputCues: SrtCue[] = []
+      try {
+        if (fs.existsSync(options.sub)) {
+          rawInputCues = parseSrt(assToSrtText(readSubtitleFile(options.sub)))
+        }
+      } catch {}
+
+      const { leadingBanners, dialogueCues: origCues, trailingBanners } = splitEdgeBanners(rawInputCues)
+      const hasIsolatedBanners = leadingBanners.length > 0 || trailingBanners.length > 0
+      if (hasIsolatedBanners) {
+        this.onLog(
+          `[SPLIT] Isolated ${leadingBanners.length + trailingBanners.length} non-dialogue banner cue(s) during alignment.`
+        )
+      }
+      // Align the parsed cues (banners removed, broken timings repaired) rather than the raw file
+      let splitSubInput = options.sub
+      if (origCues.length > 0) {
+        splitSubInput = join(tempDir, 'dialogue_in.srt')
+        fs.writeFileSync(splitSubInput, writeSrt(origCues), 'utf-8')
+      }
+
       // Pass 1A: Base global anchor (WebRTC VAD for audio, or direct .srt)
       this.onStatus('Split Sync Pass 1/2: Finding global anchor...')
       this.onLog('--- Split Sync Pass 1/2: Global Anchor ---')
       const baseOut = join(tempDir, 'p1_base.srt')
       const baseRes = await this.runSinglePass(
         audioRefInput,
-        options.sub,
+        splitSubInput,
         baseOut,
         buildBaseExtra(true, audioRefIsWav),
         (passPct) => {
@@ -504,13 +630,6 @@ export class SyncEngine {
       if (this.cancelled) {
         return { success: false, score: null }
       }
-
-      let origCues = [] as ReturnType<typeof parseSrt>
-      try {
-        if (fs.existsSync(options.sub)) {
-          origCues = parseSrt(readSubtitleFile(options.sub))
-        }
-      } catch {}
 
       let bestScore = -Infinity
       let bestOffsetSec: number | null = null
@@ -535,7 +654,7 @@ export class SyncEngine {
       const gssExtra = buildBaseExtra(gssRef === options.video, false)
       gssExtra.push('--gss')
       this.onLog('--- Split Sync Pass 1B: Speed drift check (--gss) ---')
-      const gssRes = await this.runSinglePass(gssRef, options.sub, gssOut, gssExtra, (passPct) => {
+      const gssRes = await this.runSinglePass(gssRef, splitSubInput, gssOut, gssExtra, (passPct) => {
         const basePct = isRefSub ? 32 : 28
         const span = isRefSub ? 16 : 10
         const scaled = Math.min(basePct + span, Math.round(basePct + (passPct / 100) * span))
@@ -567,7 +686,7 @@ export class SyncEngine {
         this.onLog('--- Split Sync Pass 1C: Auditok speech detector check ---')
         const auditokRes = await this.runSinglePass(
           audioRefInput,
-          options.sub,
+          splitSubInput,
           auditokOut,
           auditokExtra,
           (passPct) => {
@@ -618,13 +737,15 @@ export class SyncEngine {
       // If Pass 1 dropped leading cues (< 0s), preserve them for Pass 2 cut alignment
       // (directly via origCues when --gss wasn't used, or by restoring cues whose shifted endMs > 200ms).
       const pass1DroppedCues = origCues.length > 0 && pass1Cues.length < origCues.length
-      const usingOrigCuesForPass2 = !usedGss && pass1DroppedCues
+      // Pass 2 runs with --no-fix-framerate, so raw cues must not replace Pass 1 when Pass 1 changed the speed
+      const pass1Scaled = pass1DroppedCues && isSpeedScaled(origCues, pass1Cues)
+      const usingOrigCuesForPass2 = !usedGss && !pass1Scaled && pass1DroppedCues
       let pass2AnchorCues = usingOrigCuesForPass2 ? origCues : pass1Cues
       if (usingOrigCuesForPass2) {
         this.onLog(
           `[SPLIT] Preserving ${origCues.length - pass1Cues.length} leading cue(s) clipped by Pass 1 global shift for Pass 2 cut alignment.`
         )
-      } else if (usedGss && pass1DroppedCues) {
+      } else if ((usedGss || pass1Scaled) && pass1DroppedCues) {
         const droppedCount = origCues.length - pass1Cues.length
         const firstPass1Text = pass1Cues[0]?.text?.trim()
         if (firstPass1Text && origCues[droppedCount]?.text?.trim() === firstPass1Text) {
@@ -649,18 +770,19 @@ export class SyncEngine {
         }
       }
 
-      // Compute dynamic Pass 2 search window from reference vs. Pass-2-input subtitle runtime difference
-      let dynamicMaxOffsetSec = 300
+      // Compute dynamic Pass 2 search window from reference vs. dialogue runtime difference
+      // (keeps search tight enough to prevent false -240s collisions while expanding for large cuts or ceiling hits)
+      let dynamicMaxOffsetSec = 160
       try {
         const sourceDurationSec = pass2AnchorCues[pass2AnchorCues.length - 1].endMs / 1000
         if (refDurationSec !== null && refDurationSec > 0) {
           const diffSec = Math.abs(refDurationSec - sourceDurationSec)
-          dynamicMaxOffsetSec = Math.min(900, Math.max(300, Math.ceil(diffSec + 150)))
+          dynamicMaxOffsetSec = Math.min(900, Math.max(160, Math.ceil(diffSec + 60)))
         }
         if (usingOrigCuesForPass2 && bestOffsetSec !== null) {
           dynamicMaxOffsetSec = Math.min(
             900,
-            Math.max(dynamicMaxOffsetSec, Math.ceil(Math.abs(bestOffsetSec) + 240))
+            Math.max(dynamicMaxOffsetSec, Math.ceil(Math.abs(bestOffsetSec) + 120))
           )
         }
       } catch {}
@@ -669,7 +791,10 @@ export class SyncEngine {
 
       // Pass 2: Piecewise split (--split-penalty 7 --no-fix-framerate) with [#idx] cue tracking
       const taggedInput = tagSrtCuesForSplit(pass2AnchorCues)
-      fs.writeFileSync(pass2In, writeSrt(taggedInput), 'utf-8')
+      // Lyrics/banners have no spoken counterpart and pull cut detection off; the repair step re-places
+      // them from their neighbours' shift, as it does for any cue Pass 2 drops.
+      const alignable = taggedInput.filter((_, i) => !isNonDialogueCue(pass2AnchorCues[i].text))
+      fs.writeFileSync(pass2In, writeSrt(alignable.length >= taggedInput.length * 0.8 ? alignable : taggedInput), 'utf-8')
 
       const pass2UsingNpz = !isRefSub && (pass2RefInput === webrtcNpzPath || pass2RefInput === auditokNpzPath)
       const buildPass2Extra = (maxOffSec: number): string[] => {
@@ -703,18 +828,26 @@ export class SyncEngine {
         return { success: false, score: null }
       }
 
-      // If any significant Act (>= 25 cues) hit the dynamic search ceiling, retry once with ±900s
-      const hitCeiling =
-        dynamicMaxOffsetSec < 900 &&
+      // ffsubsync's split search can re-scale speed despite --no-fix-framerate; that output squeezes dialogue
+      if (
         pass2Res.code === 0 &&
-        pass2Res.splitSegments.some(
-          (seg) => seg.cues >= 25 && Math.abs(seg.offsetSec) >= dynamicMaxOffsetSec - 5
-        )
-      if (hitCeiling) {
-        const retryMaxOffsetSec = 900
-        const pass2RetryOut = join(tempDir, 'pass2_retry_out.srt')
+        fs.existsSync(pass2Out) &&
+        !hasSteadySegmentOffsets(pass2AnchorCues, parseSrt(readSubtitleFile(pass2Out)))
+      ) {
+        this.onLog('[SPLIT] Pass 2 re-scaled subtitle speed — discarding it.')
+        pass2Res = { ...pass2Res, code: -1 }
+      }
+
+      let currentMaxOffsetSec = dynamicMaxOffsetSec
+      let retryMaxOffsetSec: number | null
+      while (
+        !this.cancelled &&
+        pass2Res.code === 0 &&
+        (retryMaxOffsetSec = nextPass2Window(currentMaxOffsetSec, dynamicMaxOffsetSec, pass2Res.splitSegments)) !== null
+      ) {
+        const pass2RetryOut = join(tempDir, `pass2_retry_${retryMaxOffsetSec}_out.srt`)
         this.onLog(
-          `[SPLIT] Scene segment hit ±${dynamicMaxOffsetSec}s search ceiling — retrying with ±${retryMaxOffsetSec}s...`
+          `[SPLIT] Scene segment hit ±${currentMaxOffsetSec}s search ceiling — retrying with ±${retryMaxOffsetSec}s...`
         )
         this.onStatus('Split Sync: Expanding cut search window...')
         const retryRes = await this.runSinglePass(
@@ -727,10 +860,14 @@ export class SyncEngine {
             this.onProgress(scaled, `Split Sync: Expanding cut search (${scaled}%)...`)
           }
         )
-        if (!this.cancelled && retryRes.code === 0 && fs.existsSync(pass2RetryOut) && fs.statSync(pass2RetryOut).size > 0) {
-          pass2Res = retryRes
-          activePass2Out = pass2RetryOut
+        if (this.cancelled || retryRes.code !== 0 || !fs.existsSync(pass2RetryOut) || fs.statSync(pass2RetryOut).size === 0) break
+        if (!hasSteadySegmentOffsets(pass2AnchorCues, parseSrt(readSubtitleFile(pass2RetryOut)))) {
+          this.onLog(`[SPLIT] ±${retryMaxOffsetSec}s search re-scaled subtitle speed — keeping the earlier Pass 2 result.`)
+          break
         }
+        pass2Res = retryRes
+        activePass2Out = pass2RetryOut
+        currentMaxOffsetSec = retryMaxOffsetSec
       }
 
       if (this.cancelled) {
@@ -746,7 +883,19 @@ export class SyncEngine {
               `[SPLIT-REPAIR] Preserved chronological order for ${fixedCount} unmatched/jumped cue(s).`
             )
           }
-          fs.writeFileSync(options.out, writeSrt(repairedCues), 'utf-8')
+
+          let finalDialogue = repairedCues
+          if (isRefSub && parsedRefCues.length > 0 && !this.cancelled) {
+            finalDialogue = await this.recoverSwappedOpeningScene(
+              pass2AnchorCues,
+              repairedCues,
+              parsedRefCues,
+              tempDir
+            )
+          }
+
+          const finalOutCues = reattachEdgeBanners(finalDialogue, origCues, leadingBanners, trailingBanners)
+          fs.writeFileSync(options.out, writeSrt(finalOutCues), 'utf-8')
           sanitizeOutputSrt(options.out)
           this.onProgress(100, 'Split sync complete!')
           return { success: true, score: pass2Res.score ?? bestScore }
@@ -755,7 +904,7 @@ export class SyncEngine {
 
       // Safe fallback to Pass 1 if Pass 2 failed or returned empty
       this.onLog('[SPLIT] Pass 2 produced no cuts — using Pass 1 global alignment.')
-      fs.copyFileSync(pass1Out, options.out)
+      fs.writeFileSync(options.out, writeSrt(reattachEdgeBanners(pass1Cues, origCues, leadingBanners, trailingBanners)), 'utf-8')
       sanitizeOutputSrt(options.out)
       this.onProgress(100, 'Split sync complete!')
       return { success: true, score: bestScore > -Infinity ? bestScore : null }
@@ -769,5 +918,137 @@ export class SyncEngine {
         } catch (e) {}
       }
     }
+  }
+
+  /**
+   * Recovers a short non-recap opening scene (5-20 cues) that was displaced when the
+   * immediately following scene moved earlier in an alternate/Extended cut (scene swap).
+   */
+  private async recoverSwappedOpeningScene(
+    anchorCues: SrtCue[],
+    repairedCues: SrtCue[],
+    refCues: SrtCue[],
+    tempDir: string
+  ): Promise<SrtCue[]> {
+    if (anchorCues.length !== repairedCues.length || anchorCues.length < 30 || refCues.length < 15) {
+      return repairedCues
+    }
+
+    // Find the first >=12s scene gap within the first 25 cues
+    let sceneEndIdx = -1
+    for (let i = 0; i < Math.min(24, anchorCues.length - 20); i++) {
+      if (anchorCues[i + 1].startMs - anchorCues[i].endMs >= 12_000) {
+        sceneEndIdx = i
+        break
+      }
+    }
+    if (sceneEndIdx < 4 || sceneEndIdx > 19) return repairedCues
+
+    const sceneCount = sceneEndIdx + 1
+    const sceneSlice = anchorCues.slice(0, sceneCount)
+    const joinedText = sceneSlice.map((c) => c.text).join(' ')
+    if (isRecapKeywordText(joinedText)) return repairedCues
+    const styledRatio = sceneSlice.filter((c) => isStyledRecapCue(c.text)).length / sceneCount
+    if (styledRatio >= 0.7) return repairedCues
+
+    // Check if the following scene (>= 20 cues) shifted backwards by >= 30s over this opening scene
+    const nextStartIdx = sceneCount
+    const nextShiftMs = repairedCues[nextStartIdx].startMs - anchorCues[nextStartIdx].startMs
+    if (nextShiftMs > -30_000) return repairedCues
+
+    let nextEndIdx = nextStartIdx
+    while (nextEndIdx + 1 < repairedCues.length) {
+      const curShift = repairedCues[nextEndIdx + 1].startMs - anchorCues[nextEndIdx + 1].startMs
+      if (curShift > -20_000 && nextEndIdx - nextStartIdx + 1 >= 20) break
+      if (repairedCues[nextEndIdx + 1].startMs - repairedCues[nextEndIdx].endMs >= 45_000 && nextEndIdx - nextStartIdx + 1 >= 20) {
+        break
+      }
+      nextEndIdx++
+    }
+    if (nextEndIdx - nextStartIdx + 1 < 20 || nextEndIdx + 1 >= repairedCues.length) {
+      return repairedCues
+    }
+
+    // Also verify the opening scene was actually displaced (shifted backwards with N rather than keeping its >=12s gap)
+    const repairedGap = repairedCues[nextStartIdx].startMs - repairedCues[sceneEndIdx].endMs
+    if (repairedGap >= 10_000 && repairedCues[0].startMs >= anchorCues[0].startMs - 15_000) {
+      return repairedCues
+    }
+
+    const windowStartMs = repairedCues[nextEndIdx].endMs + 2_000
+    const windowEndMs = repairedCues[nextEndIdx + 1].startMs - 2_000
+    if (windowEndMs - windowStartMs < 15_000) return repairedCues
+
+    const gapRefCues = refCues.filter((c) => c.startMs >= windowStartMs && c.endMs <= windowEndMs)
+    if (gapRefCues.length < 5) return repairedCues
+
+    // Split unoccupied reference cues in the gap into scene clusters separated by >=12s
+    const clusters: SrtCue[][] = [[gapRefCues[0]]]
+    for (let i = 1; i < gapRefCues.length; i++) {
+      if (gapRefCues[i].startMs - gapRefCues[i - 1].endMs >= 12_000) {
+        clusters.push([gapRefCues[i]])
+      } else {
+        clusters[clusters.length - 1].push(gapRefCues[i])
+      }
+    }
+
+    const sceneSpanMs = Math.max(1000, sceneSlice[sceneSlice.length - 1].endMs - sceneSlice[0].startMs)
+    let bestCluster: SrtCue[] | null = null
+    let bestScore = Infinity
+
+    for (const cluster of clusters) {
+      if (cluster.length < 5) continue
+      const countRatio = cluster.length / sceneCount
+      const clusterSpanMs = Math.max(1000, cluster[cluster.length - 1].endMs - cluster[0].startMs)
+      const spanRatio = clusterSpanMs / sceneSpanMs
+      if (countRatio < 0.6 || countRatio > 1.6 || spanRatio < 0.6 || spanRatio > 1.6) continue
+
+      const isIsolated = cluster[0].startMs - repairedCues[nextEndIdx].endMs >= 12_000
+      const err = Math.abs(countRatio - 1) + Math.abs(spanRatio - 1) - (isIsolated ? 0.3 : 0)
+      if (err < bestScore) {
+        bestScore = err
+        bestCluster = cluster
+      }
+    }
+
+    if (!bestCluster) return repairedCues
+
+    const swapSubPath = join(tempDir, 'swap_scene_in.srt')
+    const swapRefPath = join(tempDir, 'swap_scene_ref.srt')
+    const swapOutPath = join(tempDir, 'swap_scene_out.srt')
+    fs.writeFileSync(swapSubPath, writeSrt(sceneSlice), 'utf-8')
+    fs.writeFileSync(swapRefPath, writeSrt(bestCluster), 'utf-8')
+
+    const res = await this.runSinglePass(swapRefPath, swapSubPath, swapOutPath, [
+      '--max-offset-seconds',
+      '300',
+      '--no-fix-framerate'
+    ])
+    if (this.cancelled || res.code !== 0 || !fs.existsSync(swapOutPath)) {
+      return repairedCues
+    }
+
+    const alignedScene = parseSrt(readSubtitleFile(swapOutPath))
+    if (alignedScene.length !== sceneCount) return repairedCues
+
+    const clusterStart = bestCluster[0].startMs
+    const clusterEnd = bestCluster[bestCluster.length - 1].endMs
+    if (
+      alignedScene[0].startMs < repairedCues[nextEndIdx].endMs + 200 ||
+      alignedScene[alignedScene.length - 1].endMs > repairedCues[nextEndIdx + 1].startMs - 200 ||
+      alignedScene[0].startMs < clusterStart - 6_000 ||
+      alignedScene[alignedScene.length - 1].endMs > clusterEnd + 6_000
+    ) {
+      return repairedCues
+    }
+
+    this.onLog(
+      `[SPLIT-SWAP] Recovered swapped opening scene (${sceneCount} cues -> ${alignedScene[0].startMs >= 0 ? new Date(alignedScene[0].startMs).toISOString().slice(11, 19) : '00:00:00'}).`
+    )
+    const updated = [...repairedCues]
+    for (let i = 0; i < sceneCount; i++) {
+      updated[i] = { ...alignedScene[i], index: i + 1 }
+    }
+    return updated
   }
 }

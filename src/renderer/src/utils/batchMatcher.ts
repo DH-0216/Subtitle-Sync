@@ -163,3 +163,19 @@ export function matchVideosWithSubtitles(
 
   return results
 }
+
+/**
+ * Picks the embedded text subtitle track for a batch item: the preferred language (code or title),
+ * else the default track, else the first one.
+ */
+export function pickTextTrack<T extends { language?: string; title?: string; isDefault?: boolean }>(
+  tracks: T[],
+  preferred?: string | null
+): T | undefined {
+  const want = preferred && preferred !== 'auto' ? preferred.toLowerCase() : ''
+  return (
+    (want ? tracks.find((t) => t.language?.toLowerCase() === want || t.title?.toLowerCase().includes(want)) : undefined) ||
+    tracks.find((t) => t.isDefault) ||
+    tracks[0]
+  )
+}
