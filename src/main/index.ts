@@ -762,8 +762,16 @@ app.whenReady().then(() => {
       }
 
       // ffsubsync runs ffmpeg with no format restriction, so refuse manifests before it sees them
-      if (!usingExternalRef && !(await isSupportedContainer(params.video))) {
-        return fail(`Not a supported video file: "${params.video}"`, 'Unsupported video file', 'Unsupported video file')
+      if (!usingExternalRef) {
+        let supported: boolean
+        try {
+          supported = await isSupportedContainer(params.video)
+        } catch (e: any) {
+          return fail(`Could not check the video: ${e.message}`, 'Could not check the video', `Could not check the video: ${e.message}`)
+        }
+        if (!supported) {
+          return fail(`Not a supported video file: "${params.video}"`, 'Unsupported video file', 'Unsupported video file')
+        }
       }
       if (currentEngine.isCancelled()) {
         return { success: false, cancelled: true }
@@ -1123,6 +1131,7 @@ app.whenReady().then(() => {
   app.on('will-quit', () => {
     activeSyncEngine?.cancel()
     cancelSubtitleGeneration()
+    cancelExtraction()
   })
 
   createWindow()

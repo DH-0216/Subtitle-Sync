@@ -38,7 +38,7 @@
 - **🎙️ Offline AI Subtitle Generation (Whisper.cpp)**: Automatically transcribe speech from videos into synchronized `.srt` subtitles completely offline using local Whisper models (Tiny, Base, Small, Medium, Large-v3-Turbo) — 100% private with no cloud uploads required.
 - **🌐 AI Subtitle Translation**: Translate subtitles into any target language with one click using Google Gemini or OpenAI API keys.
 - **📦 Embedded Subtitle Track Extractor**: Easily extract existing embedded subtitle streams (SRT, ASS, VTT, etc.) directly from multi-track MKV/MP4 files with interactive clickable track cards, format/SDH badges, and residual formatting tag cleaning.
-- **Audio Track Picker**: Detects multi-track video streams via ffprobe and allows picking the exact audio track (language, codec, channels) matching your subtitle.
+- **Audio Track Picker**: Detects multi-track video streams via FFmpeg and allows picking the exact audio track (language, codec, channels) matching your subtitle.
 - **Guided Step-by-Step Workflow**: Clear 3-step interface with intelligent lock states until video and subtitle files are loaded.
 - **🔄 Smart In-App Auto-Updater**: Instant notification when a new release is available with changelog viewer, lightweight differential delta downloads (~15–20 MB), and silent in-place installation.
 - **🎨 Modern UI, Themes & Dark Mode**: Sleek cards, clean typography, dynamic status indicators, and one-click switching between Dark, Light, and **Glassmorphism (Frosted Glass)** themes.

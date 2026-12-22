@@ -182,6 +182,8 @@ export class SyncEngine {
         for (const line of lines) {
           const trimmed = line.trim()
           if (!trimmed) continue
+          // The app ships no ffprobe, so ffsubsync's two warnings about it are expected noise
+          if (/ffprobe unavailable|WARNING\s+\[WinError 2\].*speech_transformers/.test(trimmed)) continue
           this.onLog(trimmed)
 
           // Parse explicit percentage if present (monotonic only)

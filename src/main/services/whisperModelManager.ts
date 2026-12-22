@@ -122,8 +122,9 @@ const FALLBACK_MODELS_CATALOG: Array<{ id: string; filename: string; sizeBytes: 
 let cachedRemoteModels: Array<{ id: string; filename: string; sizeBytes: number }> | null = null
 let cachedModelsFetchTime = 0
 
-// Model names are plain file names: no separators, '?' or '#' that would change the save path or download URL
-const SAFE_MODEL_NAME = /^[A-Za-z0-9._-]+$/
+// Model names are plain file names: no separators, ':', '?' or '#' that would change the save path or download URL.
+// Spaces and brackets stay allowed: users name their own model files.
+const SAFE_MODEL_NAME = /^[^\\/:?#]+$/
 
 export function getWhisperModelPath(quality: string): string | null {
   const clean = (quality || '').trim()

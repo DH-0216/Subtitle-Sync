@@ -1,5 +1,5 @@
 /**
- * Binary detection and media stream probing using ffmpeg / ffprobe.
+ * Binary detection and media stream probing using ffmpeg.
  */
 import { app } from 'electron'
 import { join, dirname, resolve } from 'path'
@@ -74,14 +74,13 @@ export const INPUT_FORMAT_ARGS = [
   'matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,mpegts,mpeg,mpegvideo,flv,live_flv,asf,ogg'
 ]
 
-/** True when ffmpeg can open the file as one of the allowed containers; checked before ffsubsync reads it. */
+/**
+ * True when ffmpeg can open the file as one of the allowed containers; checked before ffsubsync reads it.
+ * Throws when the check itself cannot run (ffmpeg missing, probe timed out).
+ */
 export async function isSupportedContainer(videoPath: string): Promise<boolean> {
-  try {
-    const out = await runProcessCapture(getFfmpegPath(), [...INPUT_FORMAT_ARGS, '-i', videoPath])
-    return out.includes('Input #0')
-  } catch {
-    return false
-  }
+  const out = await runProcessCapture(getFfmpegPath(), [...INPUT_FORMAT_ARGS, '-i', videoPath])
+  return out.includes('Input #0')
 }
 
 export async function probeVideoFile(videoPath: string): Promise<{

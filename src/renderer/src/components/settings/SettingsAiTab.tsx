@@ -48,6 +48,7 @@ export interface SettingsAiTabProps {
   saveBridgeFile?: boolean
   onToggleSaveBridgeFile?: (s: boolean) => void
   onSaveAiSettings: () => void
+  saveDisabled?: boolean
   savedSuccess: boolean
   onOpenKeyPortal: (url: string) => void
 }
@@ -78,6 +79,7 @@ export const SettingsAiTab: React.FC<SettingsAiTabProps> = ({
   saveBridgeFile = false,
   onToggleSaveBridgeFile,
   onSaveAiSettings,
+  saveDisabled = false,
   savedSuccess,
   onOpenKeyPortal
 }) => {
@@ -353,7 +355,9 @@ export const SettingsAiTab: React.FC<SettingsAiTabProps> = ({
         <button
           type="button"
           onClick={onSaveAiSettings}
-          className="px-5 py-2 rounded-xl bg-app-primary hover:bg-app-primary-hover text-app-primary-fg font-semibold text-xs transition-all shadow-2xs active:scale-[0.99] flex items-center gap-1.5 cursor-pointer"
+          disabled={saveDisabled}
+          title={saveDisabled ? 'Enter the API key for this provider first' : undefined}
+          className="disabled:opacity-50 disabled:cursor-not-allowed px-5 py-2 rounded-xl bg-app-primary hover:bg-app-primary-hover text-app-primary-fg font-semibold text-xs transition-all shadow-2xs active:scale-[0.99] flex items-center gap-1.5 cursor-pointer"
         >
           {savedSuccess ? (
             <>

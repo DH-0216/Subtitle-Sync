@@ -152,6 +152,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = (props) => {
                 saveBridgeFile={state.saveBridgeFile}
                 onToggleSaveBridgeFile={state.handleToggleSaveBridgeFile}
                 onSaveAiSettings={state.handleSaveAiSettings}
+                // Saving a new provider with no key would delete the stored one
+                saveDisabled={
+                  state.draftProvider !== state.savedProvider &&
+                  !state.draftApiKey.trim() &&
+                  Boolean(state.savedApiKey.trim())
+                }
                 savedSuccess={state.savedSuccess}
                 onOpenKeyPortal={state.handleOpenKeyPortal}
               />

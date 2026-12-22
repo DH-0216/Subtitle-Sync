@@ -513,19 +513,21 @@ export function downloadAndInstallUpdate(
   return executeDirectDownload(downloadUrl, onProgress)
 }
 
+// Full path: cmd.exe would otherwise look for the tool in the current directory first
+const SYSTEM32 = '%SystemRoot%\\System32\\'
+
 /**
  * Writes `<scriptName>` and starts it detached: it waits (up to 30s) for this process to exit, runs `steps`,
  * then deletes itself. `vars` are environment variables the steps read, such as %UPDATE_SRC%.
  */
 export function runScriptAfterExit(scriptName: string, steps: string[], vars: Record<string, string>): void {
-  const sys = '%SystemRoot%\\System32\\'
   const batContent = [
     '@echo off',
     // Off, so a '!' in a path survives %VAR% expansion
     'setlocal DisableDelayedExpansion',
     // Wait-Process, not 'tasklist | findstr': that pipe never returns in a detached, console-less cmd.exe
-    `${sys}WindowsPowerShell\\v1.0\\powershell.exe -NoProfile -NonInteractive -Command "Wait-Process -Id %APP_PID% -Timeout 30 -ErrorAction SilentlyContinue"`,
-    ...steps.map((step) => step.replace('timeout /t', `${sys}timeout.exe /t`)),
+    `${SYSTEM32}WindowsPowerShell\\v1.0\\powershell.exe -NoProfile -NonInteractive -Command "Wait-Process -Id %APP_PID% -Timeout 30 -ErrorAction SilentlyContinue"`,
+    ...steps,
     '(goto) 2>nul & del "%~f0"'
   ].join('\r\n') + '\r\n'
 
@@ -544,9 +546,9 @@ export function runScriptAfterExit(scriptName: string, steps: string[], vars: Re
  * Runs the installer silently once this process exits. With `relaunchExe` it waits for the installer,
  * deletes it and starts the updated app.
  */
-function launchInstallerAfterExit(installerPath: string, relaunchExe?: string): void {
+export function launchInstallerAfterExit(installerPath: string, relaunchExe?: string): void {
   const steps = relaunchExe
-    ? ['start /wait "" "%UPDATE_SRC%" /S', 'del "%UPDATE_SRC%" >nul 2>nul', 'timeout /t 1 /nobreak >nul', 'start "" "%UPDATE_DST%"']
+    ? ['start /wait "" "%UPDATE_SRC%" /S', 'del "%UPDATE_SRC%" >nul 2>nul', `${SYSTEM32}timeout.exe /t 1 /nobreak >nul`, 'start "" "%UPDATE_DST%"']
     : ['start "" "%UPDATE_SRC%" /S']
   runScriptAfterExit('launch-setup.bat', steps, { UPDATE_SRC: installerPath, UPDATE_DST: relaunchExe || '' })
 }
@@ -574,7 +576,7 @@ export function restartAndInstallApp(): void {
             ':copy_retry',
             'copy /y "%UPDATE_SRC%" "%UPDATE_DST%" >nul 2>nul',
             'if not errorlevel 1 goto copied',
-            'timeout /t 1 /nobreak >nul',
+            `${SYSTEM32}timeout.exe /t 1 /nobreak >nul`,
             'set /a copy_count+=1',
             'if %copy_count% lss 15 goto copy_retry',
             ':copied',

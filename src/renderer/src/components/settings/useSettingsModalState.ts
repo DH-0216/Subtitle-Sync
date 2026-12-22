@@ -1,9 +1,9 @@
 import { useState, useEffect } from "react";
 import toast from "react-hot-toast";
-import { EXTERNAL_LINKS, getGeminiVerifyUrl } from "@shared/links";
+import { EXTERNAL_LINKS } from "@shared/links";
 import { formatUserFriendlyError } from "@shared/errorUtils";
 import { APP_VERSION, compareVersions } from "@shared/version";
-import { AiProviderId, GeminiThinkingLevel, getAiProvider } from "@shared/aiModels";
+import { AiProviderId, GeminiThinkingLevel } from "@shared/aiModels";
 import { getLanguageConfig } from "@shared/translationPrompts";
 import { ThemeMode } from "../common";
 import { useSettingsStore, useUIStore, useUpdaterStore } from "../../store";
@@ -281,80 +281,13 @@ export function useSettingsModalState(props: SettingsModalProps = {}) {
     setVerifyStatus(null);
 
     try {
-      let res: {
-        valid: boolean;
-        message: string;
-        models?: Array<{ id: string; name: string }>;
-      };
-
-      if (window.api?.ai?.verifyKey) {
-        res = await window.api.ai.verifyKey(draftProvider, cleanKey);
-        if (res.valid && res.models && res.models.length > 0) {
-          setAvailableModels(res.models);
-          if (draftModel && draftModel !== "auto") {
-            const exists = res.models.some((m) => m.id === draftModel);
-            if (!exists) {
-              setDraftModel("auto");
-            }
-          }
-        }
-      } else {
-        const providerMeta = getAiProvider(draftProvider);
-        if (draftProvider === "gemini") {
-          const response = await fetch(getGeminiVerifyUrl(), {
-            headers: { "x-goog-api-key": cleanKey },
-          });
-          if (response.ok) {
-            const data = await response.json().catch(() => null);
-            const rawModels = (data?.models || [])
-              .filter((m: any) =>
-                m.supportedGenerationMethods?.includes("generateContent")
-              )
-              .map((m: any) => (m.name || "").replace(/^models\//, ""));
-            const ordered = providerMeta.buildDynamicChain(rawModels);
-            const models = ordered
-              .filter((id) => !id.toLowerCase().includes("preview"))
-              .map((id) => ({ id, name: id }));
-            if (models.length > 0) {
-              setAvailableModels(models);
-            }
-            res = {
-              valid: true,
-              message: `${providerMeta.name} API Key is valid and active!`,
-              models
-            };
-          } else {
-            const data = await response.json().catch(() => null);
-            const errMsg = data?.error?.message || `HTTP ${response.status}`;
-            res = {
-              valid: false,
-              message: `Invalid ${providerMeta.name} Key: ${errMsg}`
-            };
-          }
-        } else {
-          const response = await fetch(EXTERNAL_LINKS.OPENAI_MODELS_API, {
-            headers: { Authorization: `Bearer ${cleanKey}` }
-          });
-          if (response.ok) {
-            const data = await response.json().catch(() => null);
-            const rawIds = (data?.data || []).map((m: any) => m.id || "");
-            const ordered = providerMeta.buildDynamicChain(rawIds);
-            const models = ordered.map((id) => ({ id, name: id }));
-            if (models.length > 0) {
-              setAvailableModels(models);
-            }
-            res = {
-              valid: true,
-              message: `${providerMeta.name} API Key is valid and active!`,
-              models
-            };
-          } else {
-            const data = await response.json().catch(() => null);
-            const errMsg = data?.error?.message || `HTTP ${response.status}`;
-            res = {
-              valid: false,
-              message: `Invalid ${providerMeta.name} Key: ${errMsg}`
-            };
+      const res = await window.api.ai.verifyKey(draftProvider, cleanKey);
+      if (res.valid && res.models && res.models.length > 0) {
+        setAvailableModels(res.models);
+        if (draftModel && draftModel !== "auto") {
+          const exists = res.models.some((m) => m.id === draftModel);
+          if (!exists) {
+            setDraftModel("auto");
           }
         }
       }
