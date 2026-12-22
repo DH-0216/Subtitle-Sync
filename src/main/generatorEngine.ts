@@ -224,9 +224,8 @@ export async function executeSubtitleGeneration(
     }
 
     const targetBase = video ? video.replace(/\.[^/.]+$/, '') : sourceSubPath.replace(/\.[^/.]+$/, '')
-    const isTempExtracted = Boolean(
-      deleteSourceAfter || sourceSubPath.includes('temp_extract_') || sourceSubPath.startsWith(app.getPath('temp'))
-    )
+    // Only the caller knows the file is ours: a user's own file can also live under %TEMP% (e.g. opened from a zip)
+    const isTempExtracted = Boolean(deleteSourceAfter)
     // Deletes a temp-extracted source; with saveBridgeFile it is kept next to the video first (not after a cancel)
     const releaseTempSource = (): string | undefined => {
       if (!isTempExtracted || !fs.existsSync(sourceSubPath)) return undefined

@@ -948,6 +948,219 @@ export function useBatchWorkflow(options: UseBatchWorkflowOptions = {}) {
     totalItemsCountRef.current = totalItemsCount
     completedCountRef.current = 0
 
+    const patchItem = (id: string, patch: Partial<BatchItem>) =>
+      setItems((prev) => prev.map((it) => (it.id === id ? { ...it, ...patch } : it)))
+
+    // Each job runs one queue item: it returns the result, null when cancelled, or throws with the reason it failed
+    type JobOutcome = { output?: string; message: string; log: string; patch?: Partial<BatchItem> } | null
+    const CANCELLED = null
+
+    const runSyncItem = async (item: BatchItem): Promise<JobOutcome> => {
+      const sub = cleanPathString(item.subPath!)
+      const video = cleanPathString(item.videoPath!)
+      let effectiveSyncMode: SyncMode = (syncMode === 'Best Match' ? 'Standard' : syncMode) as SyncMode
+
+      if (syncMode === 'Best Match') {
+        patchItem(item.id, { statusMessage: 'Analyzing media for Best Match recommendation...' })
+        try {
+          if (window.api?.engine?.recommend) {
+            const rec = await window.api.engine.recommend(video, sub)
+            if (rec?.mode && ['Standard', 'Smart', 'Split sync'].includes(rec.mode)) {
+              effectiveSyncMode = rec.mode as SyncMode
+              addLog(`[BEST MATCH] "${item.name}": Selected "${effectiveSyncMode}" (${rec.title || ''} ${rec.hint || ''})`)
+            }
+          }
+        } catch (err: any) {
+          addLog(
+            `[BEST MATCH WARNING] Recommender analysis skipped (${err?.message || 'media inspection'}), defaulting to Standard mode.`
+          )
+        }
+        patchItem(item.id, { usedSyncMode: effectiveSyncMode, statusMessage: `Best Match: Selected ${effectiveSyncMode} mode...` })
+      } else {
+        patchItem(item.id, { usedSyncMode: effectiveSyncMode })
+      }
+      if (cancelRequestedRef.current) return CANCELLED
+
+      let referenceType: 'audio' | 'embedded-sub' = 'audio'
+      let referenceSubTrackIndex: number | null = null
+      if (syncReferenceMode === 'embedded-sub' && window.api?.engine?.probe) {
+        try {
+          const probeRes = await window.api.engine.probe(video)
+          const textTracks = (probeRes?.subtitleTracks || []).filter((t) => t.isText)
+          if (textTracks.length > 0) {
+            const chosen =
+              textTracks.find((t) => /^(en|eng)$/i.test(t.language)) ||
+              textTracks.find((t) => t.isDefault) ||
+              textTracks[0]
+            referenceType = 'embedded-sub'
+            referenceSubTrackIndex = chosen.index
+            addLog(`[BATCH SYNC] "${item.name}": Using embedded reference subtitle track #${chosen.index} (${chosen.language})`)
+          } else {
+            addLog(`[BATCH SYNC] "${item.name}": No embedded text subtitle track found; falling back to video audio track.`)
+          }
+        } catch {
+          addLog(`[BATCH SYNC] "${item.name}": Probe failed for embedded subtitle check; falling back to video audio track.`)
+        }
+      }
+      if (cancelRequestedRef.current) return CANCELLED
+
+      activeStepRef.current = 'sync'
+      const result = await window.api.engine.startSync({
+        video,
+        sub,
+        mode: effectiveSyncMode,
+        referenceType,
+        referenceSubTrackIndex,
+        skipIntroRecap
+      })
+      activeStepRef.current = null
+      if (cancelRequestedRef.current || result?.cancelled) return CANCELLED
+      if (!result?.success || !result?.out) {
+        throw new Error(result?.error || 'Synchronization failed to generate output file.')
+      }
+      return {
+        output: result.out,
+        message: `Synchronized with ${effectiveSyncMode} mode!`,
+        log: `[BATCH SUCCESS] Synced (${effectiveSyncMode}): ${result.out}`,
+        patch: { usedSyncMode: effectiveSyncMode }
+      }
+    }
+
+    const runGenerateItem = async (item: BatchItem): Promise<JobOutcome> => {
+      activeStepRef.current = 'generate'
+      const result = await window.api.generator.startGenerate({
+        video: cleanPathString(item.videoPath!),
+        sourceType: 'video',
+        modelQuality: whisperModelQuality,
+        format: generateFormat,
+        language: generateLanguage,
+        aiApiKey,
+        aiProvider,
+        aiModel,
+        customPrompt: resolveEffectiveAiPrompt(generateLanguage, aiPrompt, aiPromptsByLang),
+        saveBridgeFile: settingsStore.saveBridgeFile
+      })
+      activeStepRef.current = null
+      if (cancelRequestedRef.current) return CANCELLED
+      if (!result?.success) throw new Error(result?.message || result?.error || 'Generation failed.')
+      return { output: result.output, message: 'Generated successfully!', log: `[BATCH SUCCESS] Generated subtitle: ${result.output}` }
+    }
+
+    const runTranslateItem = async (item: BatchItem): Promise<JobOutcome> => {
+      let sourceSubToTranslate = translateSource === 'subtitles' ? cleanPathString(item.subPath) : ''
+      let isTempExtraction = false
+
+      // Translating an embedded subtitle track: extract it to a temp file first
+      if (translateSource === 'embedded' || (!sourceSubToTranslate && item.videoPath)) {
+        const cleanVideoPath = cleanPathString(item.videoPath)
+        patchItem(item.id, { statusMessage: 'Detecting embedded subtitle tracks...' })
+        const probeRes = await window.api.engine.probe(cleanVideoPath)
+        const textTracks = (probeRes?.subtitleTracks || []).filter((t: any) => t.isText)
+        if (textTracks.length === 0) {
+          throw new Error(`No embedded text subtitle tracks found in "${item.name}".`)
+        }
+        const chosenTrack = pickTextTrack(textTracks, preferredTrackLang)!
+        const trackLabel = `Track #${chosenTrack.index + 1} (${chosenTrack.language?.toUpperCase() || 'SUB'})`
+        patchItem(item.id, { statusMessage: `Extracting ${trackLabel}...` })
+        addLog(`[BATCH TRANSLATE] Extracting embedded ${trackLabel} from "${item.name}"`)
+
+        activeStepRef.current = 'extract'
+        const extractRes = await window.api.extractor.extractSingle({
+          videoPath: cleanVideoPath,
+          track: chosenTrack,
+          isTemporary: true,
+          cleanTags: true
+        })
+        activeStepRef.current = null
+        if (!extractRes?.success || !extractRes?.outputPath) {
+          throw new Error(extractRes?.error || 'Failed to extract embedded subtitle track from video.')
+        }
+        sourceSubToTranslate = cleanPathString(extractRes.outputPath)
+        isTempExtraction = true
+      }
+
+      if (!sourceSubToTranslate) {
+        throw new Error('No subtitle file or embedded track available for translation.')
+      }
+
+      activeStepRef.current = 'translate'
+      const result = await window.api.generator.startGenerate({
+        video: cleanPathString(item.videoPath) || '',
+        trackIndex: 0,
+        sourceType: 'subtitle',
+        sourceSubPath: sourceSubToTranslate,
+        deleteSourceAfter: isTempExtraction,
+        language: translateLanguage,
+        format: translateFormat,
+        aiApiKey,
+        aiProvider,
+        aiModel,
+        customPrompt: resolveEffectiveAiPrompt(translateLanguage, aiPrompt, aiPromptsByLang),
+        saveBridgeFile: settingsStore.saveBridgeFile
+      })
+      activeStepRef.current = null
+      if (cancelRequestedRef.current) return CANCELLED
+      if (!result?.success) throw new Error(result?.message || result?.error || 'Translation failed.')
+      return { output: result.output, message: 'Translated successfully!', log: `[BATCH SUCCESS] Translated subtitle: ${result.output}` }
+    }
+
+    const runExtractItem = async (item: BatchItem): Promise<JobOutcome> => {
+      const video = cleanPathString(item.videoPath!)
+      if (!video) throw new Error('No video file provided for subtitle extraction.')
+
+      patchItem(item.id, { statusMessage: 'Scanning embedded subtitle tracks...' })
+      const probeRes = await window.api.engine.probe(video)
+      const textTracks = (probeRes?.subtitleTracks || []).filter((t: any) => t.isText)
+      if (textTracks.length === 0) {
+        throw new Error(`No embedded text subtitle tracks found in "${item.name}".`)
+      }
+      if (cancelRequestedRef.current) return CANCELLED
+
+      if (extractTrackOption === 'all') {
+        patchItem(item.id, { statusMessage: `Extracting all ${textTracks.length} tracks...` })
+        addLog(`[BATCH EXTRACT] Extracting all ${textTracks.length} tracks from "${item.name}"...`)
+        activeStepRef.current = 'extract'
+        const extractRes = await window.api.extractor.extractMultiple({
+          videoPath: video,
+          tracks: textTracks,
+          cleanTags: extractCleanTags
+        })
+        activeStepRef.current = null
+        if (cancelRequestedRef.current || extractRes?.cancelled) return CANCELLED
+        if (!extractRes?.success || !extractRes?.extracted?.length) {
+          throw new Error(extractRes?.failed?.[0]?.error || 'Failed to extract subtitle tracks.')
+        }
+        return {
+          output: extractRes.extracted[0]?.outputPath,
+          message: `Extracted ${extractRes.extracted.length} track(s) successfully!`,
+          log: `[BATCH SUCCESS] Extracted ${extractRes.extracted.length} tracks from "${item.name}".`
+        }
+      }
+
+      const chosenTrack = pickTextTrack(textTracks, extractTrackOption)!
+      const trackLabel = `Track #${chosenTrack.index + 1} (${chosenTrack.language?.toUpperCase() || 'SUB'}${chosenTrack.title ? ' - ' + chosenTrack.title : ''})`
+      patchItem(item.id, { statusMessage: `Extracting ${trackLabel}...` })
+      addLog(`[BATCH EXTRACT] Extracting ${trackLabel} from "${item.name}"...`)
+      activeStepRef.current = 'extract'
+      const extractRes = await window.api.extractor.extractSingle({
+        videoPath: video,
+        track: chosenTrack,
+        cleanTags: extractCleanTags
+      })
+      activeStepRef.current = null
+      if (cancelRequestedRef.current || extractRes?.cancelled) return CANCELLED
+      if (!extractRes?.success || !extractRes?.outputPath) {
+        throw new Error(extractRes?.error || 'Failed to extract subtitle track from video.')
+      }
+      return {
+        output: extractRes.outputPath,
+        message: `Extracted ${trackLabel} successfully!`,
+        log: `[BATCH SUCCESS] Extracted ${trackLabel}: ${extractRes.outputPath}`
+      }
+    }
+
+    const JOB_RUNNERS = { sync: runSyncItem, generate: runGenerateItem, translate: runTranslateItem, extract: runExtractItem }
+
     for (let i = 0; i < queueSnapshot.length; i++) {
       if (cancelRequestedRef.current) break
 
@@ -1038,477 +1251,34 @@ export function useBatchWorkflow(options: UseBatchWorkflowOptions = {}) {
       addLog(`[BATCH] (${i + 1}/${totalItemsCount}) Processing [${activeJobType.toUpperCase()}]: ${currentItem.name}`)
 
       try {
-        let result: any = null
-
-        // --- JOB A: Synchronize ---
-        if (activeJobType === 'sync') {
-          const sub = cleanPathString(currentItem.subPath!)
-          const video = cleanPathString(currentItem.videoPath!)
-
-          let effectiveSyncMode: SyncMode = (syncMode === 'Best Match' ? 'Standard' : syncMode) as SyncMode
-
-          if (syncMode === 'Best Match') {
-            setItems((prev) =>
-              prev.map((it) =>
-                it.id === currentItem.id
-                  ? { ...it, statusMessage: 'Analyzing media for Best Match recommendation...' }
-                  : it
-              )
-            )
-
-            try {
-              if (window.api?.engine?.recommend) {
-                const rec = await window.api.engine.recommend(video, sub)
-                if (rec?.mode && ['Standard', 'Smart', 'Split sync'].includes(rec.mode)) {
-                  effectiveSyncMode = rec.mode as SyncMode
-                  addLog(
-                    `[BEST MATCH] "${currentItem.name}": Selected "${effectiveSyncMode}" (${rec.title || ''} ${rec.hint || ''})`
-                  )
-                }
-              }
-            } catch (err: any) {
-              addLog(
-                `[BEST MATCH WARNING] Recommender analysis skipped (${err?.message || 'media inspection'}), defaulting to Standard mode.`
-              )
-            }
-
-            setItems((prev) =>
-              prev.map((it) =>
-                it.id === currentItem.id
-                  ? {
-                      ...it,
-                      usedSyncMode: effectiveSyncMode,
-                      statusMessage: `Best Match: Selected ${effectiveSyncMode} mode...`
-                    }
-                  : it
-              )
-            )
-          } else {
-            setItems((prev) =>
-              prev.map((it) =>
-                it.id === currentItem.id
-                  ? { ...it, usedSyncMode: effectiveSyncMode }
-                  : it
-              )
-            )
-          }
-
-          if (cancelRequestedRef.current) break
-
-          let referenceType: 'audio' | 'embedded-sub' = 'audio'
-          let referenceSubTrackIndex: number | null = null
-
-          if (syncReferenceMode === 'embedded-sub' && window.api?.engine?.probe) {
-            try {
-              const probeRes = await window.api.engine.probe(video)
-              const textTracks = (probeRes?.subtitleTracks || []).filter((t) => t.isText)
-              if (textTracks.length > 0) {
-                const chosen =
-                  textTracks.find((t) => /^(en|eng)$/i.test(t.language)) ||
-                  textTracks.find((t) => t.isDefault) ||
-                  textTracks[0]
-                referenceType = 'embedded-sub'
-                referenceSubTrackIndex = chosen.index
-                addLog(
-                  `[BATCH SYNC] "${currentItem.name}": Using embedded reference subtitle track #${chosen.index} (${chosen.language})`
-                )
-              } else {
-                addLog(
-                  `[BATCH SYNC] "${currentItem.name}": No embedded text subtitle track found; falling back to video audio track.`
-                )
-              }
-            } catch {
-              addLog(
-                `[BATCH SYNC] "${currentItem.name}": Probe failed for embedded subtitle check; falling back to video audio track.`
-              )
-            }
-          }
-
-          if (cancelRequestedRef.current) break
-
-          activeStepRef.current = 'sync'
-          result = await window.api.engine.startSync({
-            video,
-            sub,
-            mode: effectiveSyncMode,
-            referenceType,
-            referenceSubTrackIndex,
-            skipIntroRecap
-          })
-          activeStepRef.current = null
-
-          if (cancelRequestedRef.current || result?.cancelled) {
-            setItems((prev) =>
-              prev.map((it) =>
-                it.id === currentItem.id
-                  ? { ...it, status: 'cancelled', statusMessage: 'Cancelled by user' }
-                  : it
-              )
-            )
-            break
-          }
-
-          if (result?.success && result?.out) {
-            const finalOut = result.out
-            const outSep = Math.max(finalOut.lastIndexOf('/'), finalOut.lastIndexOf('\\'))
-            const outDir = outSep !== -1 ? finalOut.substring(0, outSep) : undefined
-            if (outDir) setLastBatchOutputDir(outDir)
-            setItems((prev) =>
-              prev.map((it) =>
-                it.id === currentItem.id
-                  ? {
-                      ...it,
-                      status: 'completed',
-                      progress: 100,
-                      statusMessage: `Synchronized with ${effectiveSyncMode} mode!`,
-                      outputPath: finalOut,
-                      outputDir: outDir,
-                      usedSyncMode: effectiveSyncMode
-                    }
-                  : it
-              )
-            )
-            completedCount++
-            completedCountRef.current = completedCount
-            addLog(`[BATCH SUCCESS] Synced (${effectiveSyncMode}): ${finalOut}`)
-          } else {
-            throw new Error(result?.error || 'Synchronization failed to generate output file.')
-          }
+        const outcome = await JOB_RUNNERS[activeJobType](currentItem)
+        if (!outcome) {
+          patchItem(currentItem.id, { status: 'cancelled', statusMessage: 'Cancelled by user' })
+          break
         }
-
-        // --- JOB B: Whisper Generate ---
-        else if (activeJobType === 'generate') {
-          const video = cleanPathString(currentItem.videoPath!)
-          activeStepRef.current = 'generate'
-          result = await window.api.generator.startGenerate({
-            video,
-            sourceType: 'video',
-            modelQuality: whisperModelQuality,
-            format: generateFormat,
-            language: generateLanguage,
-            aiApiKey,
-            aiProvider,
-            aiModel,
-            customPrompt: resolveEffectiveAiPrompt(generateLanguage, aiPrompt, aiPromptsByLang),
-            saveBridgeFile: settingsStore.saveBridgeFile
-          })
-          activeStepRef.current = null
-
-          if (cancelRequestedRef.current || result?.cancelled) {
-            setItems((prev) =>
-              prev.map((it) =>
-                it.id === currentItem.id
-                  ? { ...it, status: 'cancelled', statusMessage: 'Cancelled by user' }
-                  : it
-              )
-            )
-            break
-          }
-
-          if (result?.success) {
-            const finalOut = result.output
-            const outDir = finalOut
-              ? finalOut.substring(0, Math.max(finalOut.lastIndexOf('/'), finalOut.lastIndexOf('\\')))
-              : undefined
-            if (outDir) setLastBatchOutputDir(outDir)
-
-            setItems((prev) =>
-              prev.map((it) =>
-                it.id === currentItem.id
-                  ? {
-                      ...it,
-                      status: 'completed',
-                      progress: 100,
-                      statusMessage: 'Generated successfully!',
-                      outputPath: finalOut,
-                      outputDir: outDir
-                    }
-                  : it
-              )
-            )
-            completedCount++
-            completedCountRef.current = completedCount
-            addLog(`[BATCH SUCCESS] Generated subtitle: ${finalOut}`)
-          } else {
-            throw new Error(result?.message || result?.error || 'Generation failed.')
-          }
-        }
-
-        // --- JOB C: AI Translate ---
-        else if (activeJobType === 'translate') {
-          let sourceSubToTranslate = translateSource === 'subtitles' ? cleanPathString(currentItem.subPath) : ''
-          let isTempExtraction = false
-
-          // If translating embedded subtitle track from video
-          if (translateSource === 'embedded' || (!sourceSubToTranslate && currentItem.videoPath)) {
-            const cleanVideoPath = cleanPathString(currentItem.videoPath)
-            setItems((prev) =>
-              prev.map((it) =>
-                it.id === currentItem.id
-                  ? { ...it, statusMessage: 'Detecting embedded subtitle tracks...' }
-                  : it
-              )
-            )
-
-            const probeRes = await window.api.engine.probe(cleanVideoPath)
-            const textTracks = (probeRes?.subtitleTracks || []).filter((t: any) => t.isText)
-            if (!textTracks || textTracks.length === 0) {
-              throw new Error(`No embedded text subtitle tracks found in "${currentItem.name}".`)
-            }
-
-            const chosenTrack = pickTextTrack(textTracks, preferredTrackLang)!
-
-            const trackLabel = `Track #${chosenTrack.index + 1} (${chosenTrack.language?.toUpperCase() || 'SUB'})`
-            setItems((prev) =>
-              prev.map((it) =>
-                it.id === currentItem.id
-                  ? { ...it, statusMessage: `Extracting ${trackLabel}...` }
-                  : it
-              )
-            )
-            addLog(`[BATCH TRANSLATE] Extracting embedded ${trackLabel} from "${currentItem.name}"`)
-
-            activeStepRef.current = 'extract'
-            const extractRes = await window.api.extractor.extractSingle({
-              videoPath: cleanVideoPath,
-              track: chosenTrack,
-              isTemporary: true,
-              cleanTags: true
-            })
-            activeStepRef.current = null
-
-            if (!extractRes?.success || !extractRes?.outputPath) {
-              throw new Error(extractRes?.error || 'Failed to extract embedded subtitle track from video.')
-            }
-
-            sourceSubToTranslate = cleanPathString(extractRes.outputPath)
-            isTempExtraction = true
-          }
-
-          if (!sourceSubToTranslate) {
-            throw new Error('No subtitle file or embedded track available for translation.')
-          }
-
-          activeStepRef.current = 'translate'
-          result = await window.api.generator.startGenerate({
-            video: cleanPathString(currentItem.videoPath) || '',
-            trackIndex: 0,
-            sourceType: 'subtitle',
-            sourceSubPath: sourceSubToTranslate,
-            deleteSourceAfter: isTempExtraction,
-            language: translateLanguage,
-            format: translateFormat,
-            aiApiKey,
-            aiProvider,
-            aiModel,
-            customPrompt: resolveEffectiveAiPrompt(translateLanguage, aiPrompt, aiPromptsByLang),
-            saveBridgeFile: settingsStore.saveBridgeFile
-          })
-          activeStepRef.current = null
-
-          if (cancelRequestedRef.current || result?.cancelled) {
-            setItems((prev) =>
-              prev.map((it) =>
-                it.id === currentItem.id
-                  ? { ...it, status: 'cancelled', statusMessage: 'Cancelled by user' }
-                  : it
-              )
-            )
-            break
-          }
-
-          if (result?.success) {
-            const finalOut = result.output
-            const outDir = finalOut
-              ? finalOut.substring(0, Math.max(finalOut.lastIndexOf('/'), finalOut.lastIndexOf('\\')))
-              : undefined
-            if (outDir) setLastBatchOutputDir(outDir)
-
-            setItems((prev) =>
-              prev.map((it) =>
-                it.id === currentItem.id
-                  ? {
-                      ...it,
-                      status: 'completed',
-                      progress: 100,
-                      statusMessage: 'Translated successfully!',
-                      outputPath: finalOut,
-                      outputDir: outDir
-                    }
-                  : it
-              )
-            )
-            completedCount++
-            completedCountRef.current = completedCount
-            addLog(`[BATCH SUCCESS] Translated subtitle: ${finalOut}`)
-          } else {
-            throw new Error(result?.message || result?.error || 'Translation failed.')
-          }
-        }
-
-        // --- JOB D: Embedded Extract ---
-        else if (activeJobType === 'extract') {
-          const video = cleanPathString(currentItem.videoPath!)
-          if (!video) {
-            throw new Error('No video file provided for subtitle extraction.')
-          }
-
-          setItems((prev) =>
-            prev.map((it) =>
-              it.id === currentItem.id
-                ? { ...it, statusMessage: 'Scanning embedded subtitle tracks...' }
-                : it
-            )
-          )
-
-          const probeRes = await window.api.engine.probe(video)
-          const textTracks = (probeRes?.subtitleTracks || []).filter((t: any) => t.isText)
-          if (!textTracks || textTracks.length === 0) {
-            throw new Error(`No embedded text subtitle tracks found in "${currentItem.name}".`)
-          }
-
-          if (cancelRequestedRef.current) break
-
-          let finalOut: string | undefined
-          let outDir: string | undefined
-
-          if (extractTrackOption === 'all') {
-            setItems((prev) =>
-              prev.map((it) =>
-                it.id === currentItem.id
-                  ? { ...it, statusMessage: `Extracting all ${textTracks.length} tracks...` }
-                  : it
-              )
-            )
-            addLog(`[BATCH EXTRACT] Extracting all ${textTracks.length} tracks from "${currentItem.name}"...`)
-
-            activeStepRef.current = 'extract'
-            const extractRes = await window.api.extractor.extractMultiple({
-              videoPath: video,
-              tracks: textTracks,
-              cleanTags: extractCleanTags
-            })
-            activeStepRef.current = null
-
-            if (cancelRequestedRef.current || extractRes?.cancelled) {
-              setItems((prev) =>
-                prev.map((it) =>
-                  it.id === currentItem.id
-                    ? { ...it, status: 'cancelled', statusMessage: 'Cancelled by user' }
-                    : it
-                )
-              )
-              break
-            }
-
-            if (!extractRes?.success || !extractRes?.extracted?.length) {
-              throw new Error(extractRes?.failed?.[0]?.error || 'Failed to extract subtitle tracks.')
-            }
-
-            finalOut = extractRes.extracted[0]?.outputPath
-            outDir = finalOut
-              ? finalOut.substring(0, Math.max(finalOut.lastIndexOf('/'), finalOut.lastIndexOf('\\')))
-              : undefined
-            if (outDir) setLastBatchOutputDir(outDir)
-
-            setItems((prev) =>
-              prev.map((it) =>
-                it.id === currentItem.id
-                  ? {
-                      ...it,
-                      status: 'completed',
-                      progress: 100,
-                      statusMessage: `Extracted ${extractRes.extracted.length} track(s) successfully!`,
-                      outputPath: finalOut,
-                      outputDir: outDir
-                    }
-                  : it
-              )
-            )
-            completedCount++
-            completedCountRef.current = completedCount
-            addLog(`[BATCH SUCCESS] Extracted ${extractRes.extracted.length} tracks from "${currentItem.name}".`)
-          } else {
-            const chosenTrack = pickTextTrack(textTracks, extractTrackOption)!
-
-            const trackLabel = `Track #${chosenTrack.index + 1} (${chosenTrack.language?.toUpperCase() || 'SUB'}${chosenTrack.title ? ' - ' + chosenTrack.title : ''})`
-            setItems((prev) =>
-              prev.map((it) =>
-                it.id === currentItem.id
-                  ? { ...it, statusMessage: `Extracting ${trackLabel}...` }
-                  : it
-              )
-            )
-            addLog(`[BATCH EXTRACT] Extracting ${trackLabel} from "${currentItem.name}"...`)
-
-            activeStepRef.current = 'extract'
-            const extractRes = await window.api.extractor.extractSingle({
-              videoPath: video,
-              track: chosenTrack,
-              cleanTags: extractCleanTags
-            })
-            activeStepRef.current = null
-
-            if (cancelRequestedRef.current || extractRes?.cancelled) {
-              setItems((prev) =>
-                prev.map((it) =>
-                  it.id === currentItem.id
-                    ? { ...it, status: 'cancelled', statusMessage: 'Cancelled by user' }
-                    : it
-                )
-              )
-              break
-            }
-
-            if (!extractRes?.success || !extractRes?.outputPath) {
-              throw new Error(extractRes?.error || 'Failed to extract subtitle track from video.')
-            }
-
-            finalOut = extractRes.outputPath
-            outDir = finalOut
-              ? finalOut.substring(0, Math.max(finalOut.lastIndexOf('/'), finalOut.lastIndexOf('\\')))
-              : undefined
-            if (outDir) setLastBatchOutputDir(outDir)
-
-            setItems((prev) =>
-              prev.map((it) =>
-                it.id === currentItem.id
-                  ? {
-                      ...it,
-                      status: 'completed',
-                      progress: 100,
-                      statusMessage: `Extracted ${trackLabel} successfully!`,
-                      outputPath: finalOut,
-                      outputDir: outDir
-                    }
-                  : it
-              )
-            )
-            completedCount++
-            completedCountRef.current = completedCount
-            addLog(`[BATCH SUCCESS] Extracted ${trackLabel}: ${finalOut}`)
-          }
-        }
+        const finalOut = outcome.output
+        const outSep = finalOut ? Math.max(finalOut.lastIndexOf('/'), finalOut.lastIndexOf('\\')) : -1
+        const outDir = finalOut && outSep !== -1 ? finalOut.substring(0, outSep) : undefined
+        if (outDir) setLastBatchOutputDir(outDir)
+        patchItem(currentItem.id, {
+          status: 'completed',
+          progress: 100,
+          statusMessage: outcome.message,
+          outputPath: finalOut,
+          outputDir: outDir,
+          ...outcome.patch
+        })
+        completedCount++
+        completedCountRef.current = completedCount
+        addLog(outcome.log)
       } catch (err: any) {
         if (cancelRequestedRef.current) {
-          setItems((prev) =>
-            prev.map((it) =>
-              it.id === currentItem.id
-                ? { ...it, status: 'cancelled', statusMessage: 'Cancelled by user' }
-                : it
-            )
-          )
+          patchItem(currentItem.id, { status: 'cancelled', statusMessage: 'Cancelled by user' })
           break
         }
         failedCount++
         const friendly = formatUserFriendlyError(err)
-        setItems((prev) =>
-          prev.map((it) =>
-            it.id === currentItem.id
-              ? { ...it, status: 'failed', progress: 0, error: friendly, statusMessage: friendly }
-              : it
-          )
-        )
+        patchItem(currentItem.id, { status: 'failed', progress: 0, error: friendly, statusMessage: friendly })
         addLog(`[BATCH ERROR] Failed on "${currentItem.name}": ${err?.message || err}`)
       }
 
@@ -1555,6 +1325,7 @@ export function useBatchWorkflow(options: UseBatchWorkflowOptions = {}) {
     skipIntroRecap,
     translateFormat,
     translateLanguage,
+    translateSource,
     preferredTrackLang,
     whisperModelQuality,
     extractTrackOption,
@@ -1564,8 +1335,8 @@ export function useBatchWorkflow(options: UseBatchWorkflowOptions = {}) {
 
   // 8. Stop / Cancel batch
   const handleStopBatch = useCallback(async () => {
+    // isProcessing stays true until the running loop exits: clearing it here let Start launch a second loop
     cancelRequestedRef.current = true
-    setIsProcessing(false)
     try {
       const step = activeStepRef.current
       activeStepRef.current = null

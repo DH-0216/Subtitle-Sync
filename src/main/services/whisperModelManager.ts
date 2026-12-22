@@ -1,11 +1,10 @@
 import { app } from 'electron'
 import { join, dirname } from 'path'
 import * as fs from 'fs'
-import * as https from 'https'
-import * as http from 'http'
 import { findBinary } from '../media'
 import { getWhisperModelDownloadUrl, EXTERNAL_LINKS } from '@shared/links'
 import { DEFAULT_WHISPER_MODELS } from '@shared/whisperModels'
+import { downloadToFile, DownloadProgress } from './download'
 
 export interface WhisperModelInfo {
   id: string
@@ -22,7 +21,7 @@ export interface WhisperModelInfo {
   isRecommended?: boolean
 }
 
-let activeDownloadRequest: any = null
+let activeDownloadController: AbortController | null = null
 
 export function getModelsDir(): string {
   const dir = join(app.getPath('userData'), 'models')
@@ -337,133 +336,37 @@ export async function getAvailableWhisperModels(forceRefresh = false): Promise<{
   return { models, source, error: fetchError }
 }
 
-export function downloadWhisperModel(
+export async function downloadWhisperModel(
   quality: string,
-  onProgress: (data: { percent: number; downloaded: number; total: number; speed: string }) => void
+  onProgress: (data: DownloadProgress) => void
 ): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const modelName = quality.endsWith('.bin') || quality.endsWith('.gguf')
-      ? quality
-      : quality.startsWith('ggml-')
-        ? `${quality}.bin`
-        : `ggml-${quality}.bin`
-    const targetPath = join(getModelsDir(), modelName)
-    const tempPath = `${targetPath}.part`
-    const url = getWhisperModelDownloadUrl(modelName)
+  const modelName = quality.endsWith('.bin') || quality.endsWith('.gguf')
+    ? quality
+    : quality.startsWith('ggml-')
+      ? `${quality}.bin`
+      : `ggml-${quality}.bin`
+  const targetPath = join(getModelsDir(), modelName)
+  const tempPath = `${targetPath}.part`
 
-    let fileStream: fs.WriteStream | null = null
-    let downloadedBytes = 0
-    let totalBytes = 0
-    let lastTime = Date.now()
-    let lastBytes = 0
-    let currentSpeed = ''
-    let settled = false
-    // A dropped or stalled connection must end the download, never leave it waiting forever
-    const fail = (err: Error) => {
-      if (settled) return
-      settled = true
-      fileStream?.destroy()
-      try {
-        if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath)
-      } catch {}
-      reject(err)
+  const controller = new AbortController()
+  activeDownloadController = controller
+  try {
+    await downloadToFile(getWhisperModelDownloadUrl(modelName), tempPath, { onProgress, signal: controller.signal })
+  } catch (err: any) {
+    const errCode = err?.code || ''
+    if (errCode === 'ENOTFOUND' || errCode === 'ECONNREFUSED' || errCode === 'ETIMEDOUT') {
+      throw new Error('No internet connection detected. Please connect to the internet to download AI models.')
     }
-
-    const executeRequest = (currentUrl: string, redirectCount = 0) => {
-      if (redirectCount > 5) {
-        fail(new Error('Too many redirects while downloading model.'))
-        return
-      }
-
-      const client = currentUrl.startsWith('https') ? https : http
-      const req = client.get(currentUrl, (res) => {
-        if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-          res.resume()
-          executeRequest(res.headers.location, redirectCount + 1)
-          return
-        }
-
-        if (res.statusCode !== 200) {
-          res.resume()
-          fail(new Error(`Failed to download model (HTTP ${res.statusCode})`))
-          return
-        }
-
-        res.on('error', (err) => fail(err))
-        res.on('aborted', () => fail(new Error('Model download was interrupted. Please try again.')))
-
-        totalBytes = parseInt(res.headers['content-length'] || '0', 10)
-        fileStream = fs.createWriteStream(tempPath)
-
-        res.on('data', (chunk) => {
-          downloadedBytes += chunk.length
-          const now = Date.now()
-          const timeDiff = (now - lastTime) / 1000
-
-          if (timeDiff >= 0.5) {
-            const bytesDiff = downloadedBytes - lastBytes
-            const bytesPerSec = bytesDiff / timeDiff
-            const mbPerSec = bytesPerSec / (1024 * 1024)
-            currentSpeed = `${mbPerSec.toFixed(1)} MB/s`
-            lastTime = now
-            lastBytes = downloadedBytes
-          }
-
-          const percent = totalBytes > 0 ? (downloadedBytes / totalBytes) * 100 : 0
-          onProgress({ percent, downloaded: downloadedBytes, total: totalBytes, speed: currentSpeed })
-        })
-
-        res.pipe(fileStream)
-
-        fileStream.on('finish', () => {
-          fileStream?.close(() => {
-            if (settled) return
-            if (totalBytes > 0 && downloadedBytes !== totalBytes) {
-              fail(new Error('Model download was incomplete. Please try again.'))
-              return
-            }
-            try {
-              if (fs.existsSync(targetPath)) {
-                fs.unlinkSync(targetPath)
-              }
-              fs.renameSync(tempPath, targetPath)
-            } catch (err: any) {
-              fail(err)
-              return
-            }
-            settled = true
-            resolve(targetPath)
-          })
-        })
-
-        fileStream.on('error', (err) => fail(err))
-      })
-
-      req.setTimeout(30_000, () => req.destroy(new Error('Model download timed out (no data for 30s).')))
-
-      req.on('error', (err) => {
-        const errCode = (err as any)?.code || ''
-        if (errCode === 'ENOTFOUND' || errCode === 'ECONNREFUSED' || errCode === 'ETIMEDOUT') {
-          fail(new Error('No internet connection detected. Please connect to the internet to download AI models.'))
-        } else {
-          fail(err)
-        }
-      })
-
-      activeDownloadRequest = req
-    }
-
-    executeRequest(url)
-  })
+    throw err
+  } finally {
+    if (activeDownloadController === controller) activeDownloadController = null
+  }
+  if (fs.existsSync(targetPath)) fs.unlinkSync(targetPath)
+  fs.renameSync(tempPath, targetPath)
+  return targetPath
 }
 
 export function cancelModelDownload(): void {
-  if (activeDownloadRequest) {
-    try {
-      activeDownloadRequest.destroy()
-    } catch (e) {
-      // ignore
-    }
-    activeDownloadRequest = null
-  }
+  activeDownloadController?.abort()
+  activeDownloadController = null
 }
