@@ -575,6 +575,8 @@ export function useSettingsModalState(props: SettingsModalProps = {}) {
     setSelectedPromptLang,
     draftApiKey,
     setDraftApiKey,
+    savedApiKey: aiApiKey,
+    savedProvider: aiProvider,
     draftProvider,
     setDraftProvider,
     draftModel,

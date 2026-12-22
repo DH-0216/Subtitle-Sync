@@ -3,6 +3,7 @@ import * as crypto from 'crypto'
 import { join } from 'path'
 import { app } from 'electron'
 import { spawn } from 'child_process'
+import { system32 } from './media'
 import { autoUpdater, CancellationToken } from 'electron-updater'
 import { EXTERNAL_LINKS } from '../shared/links'
 import { APP_VERSION, compareVersions } from '../shared/version'
@@ -514,28 +515,29 @@ export function downloadAndInstallUpdate(
 
 /**
  * Writes `<scriptName>` and starts it detached: it waits (up to 30s) for this process to exit, runs `steps`,
- * then deletes itself. `args` become %~2, %~3, ... in the script (%~1 is this process's PID).
+ * then deletes itself. `vars` are environment variables the steps read, such as %UPDATE_SRC%.
  */
-function runScriptAfterExit(scriptName: string, steps: string[], args: string[]): void {
+export function runScriptAfterExit(scriptName: string, steps: string[], vars: Record<string, string>): void {
+  const sys = '%SystemRoot%\\System32\\'
   const batContent = [
     '@echo off',
-    'setlocal EnableDelayedExpansion',
-    'set "APP_PID=%~1"',
-    'set /a wait_count=0',
-    ':wait_process',
-    'tasklist /fi "PID eq %APP_PID%" 2>nul | findstr "%APP_PID%" >nul',
-    'if not errorlevel 1 (',
-    '    timeout /t 1 /nobreak >nul',
-    '    set /a wait_count+=1',
-    '    if !wait_count! lss 30 goto wait_process',
-    ')',
-    ...steps,
+    // Off, so a '!' in a path survives %VAR% expansion
+    'setlocal DisableDelayedExpansion',
+    // Wait-Process, not 'tasklist | findstr': that pipe never returns in a detached, console-less cmd.exe
+    `${sys}WindowsPowerShell\\v1.0\\powershell.exe -NoProfile -NonInteractive -Command "Wait-Process -Id %APP_PID% -Timeout 30 -ErrorAction SilentlyContinue"`,
+    ...steps.map((step) => step.replace('timeout /t', `${sys}timeout.exe /t`)),
     '(goto) 2>nul & del "%~f0"'
   ].join('\r\n') + '\r\n'
 
-  const scriptPath = join(getPrivateUpdateDir(), scriptName)
-  fs.writeFileSync(scriptPath, batContent, 'utf-8')
-  spawn('cmd.exe', ['/c', scriptPath, String(process.pid), ...args], { detached: true, stdio: 'ignore' }).unref()
+  const dir = getPrivateUpdateDir()
+  fs.writeFileSync(join(dir, scriptName), batContent, 'utf-8')
+  // Paths travel as environment variables: on the cmd.exe command line a '&' in one would start another command
+  spawn(system32('cmd.exe'), ['/d', '/c', `.\\${scriptName}`], {
+    cwd: dir,
+    env: { ...process.env, APP_PID: String(process.pid), ...vars },
+    detached: true,
+    stdio: 'ignore'
+  }).unref()
 }
 
 /**
@@ -544,9 +546,9 @@ function runScriptAfterExit(scriptName: string, steps: string[], args: string[])
  */
 function launchInstallerAfterExit(installerPath: string, relaunchExe?: string): void {
   const steps = relaunchExe
-    ? ['start /wait "" "%~2" /S', 'del "%~2" >nul 2>nul', 'timeout /t 1 /nobreak >nul', 'start "" "%~3"']
-    : ['start "" "%~2" /S']
-  runScriptAfterExit('launch-setup.bat', steps, [installerPath, ...(relaunchExe ? [relaunchExe] : [])])
+    ? ['start /wait "" "%UPDATE_SRC%" /S', 'del "%UPDATE_SRC%" >nul 2>nul', 'timeout /t 1 /nobreak >nul', 'start "" "%UPDATE_DST%"']
+    : ['start "" "%UPDATE_SRC%" /S']
+  runScriptAfterExit('launch-setup.bat', steps, { UPDATE_SRC: installerPath, UPDATE_DST: relaunchExe || '' })
 }
 
 /**
@@ -570,18 +572,18 @@ export function restartAndInstallApp(): void {
           [
             'set /a copy_count=0',
             ':copy_retry',
-            'copy /y "%~2" "%~3" >nul 2>nul',
-            'if errorlevel 1 (',
-            '    timeout /t 1 /nobreak >nul',
-            '    set /a copy_count+=1',
-            '    if !copy_count! lss 15 goto copy_retry',
-            ')',
-            'if exist "%~3" (',
-            '    del "%~2" >nul 2>nul',
-            '    start "" "%~3"',
+            'copy /y "%UPDATE_SRC%" "%UPDATE_DST%" >nul 2>nul',
+            'if not errorlevel 1 goto copied',
+            'timeout /t 1 /nobreak >nul',
+            'set /a copy_count+=1',
+            'if %copy_count% lss 15 goto copy_retry',
+            ':copied',
+            'if exist "%UPDATE_DST%" (',
+            '    del "%UPDATE_SRC%" >nul 2>nul',
+            '    start "" "%UPDATE_DST%"',
             ')'
           ],
-          [downloadedInstallerPath, targetPortablePath]
+          { UPDATE_SRC: downloadedInstallerPath, UPDATE_DST: targetPortablePath }
         )
 
         setTimeout(() => {

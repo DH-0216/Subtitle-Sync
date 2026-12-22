@@ -1,7 +1,7 @@
 import { app, shell, BrowserWindow, ipcMain, dialog, Menu, MenuItem, clipboard, Notification, net, session } from 'electron'
 import { join, basename } from 'path'
 import * as fs from 'fs'
-import { probeVideoFile, findBinary, getSubtitleSyncDetails } from './media'
+import { probeVideoFile, findBinary, getSubtitleSyncDetails, isSupportedContainer } from './media'
 import { SyncEngine } from './syncEngine'
 import { loadSettings, saveSettings } from './settings'
 import { parseSrt, getUniqueFilePath, detectLeadingRecap, createRecapTrimmedSrt, readSubtitleFile, assToSrtText } from './srtTools'
@@ -761,6 +761,14 @@ app.whenReady().then(() => {
         return fail(`Video file does not exist or cannot be accessed: "${params.video}"`, 'Video file not found', 'Video file not found')
       }
 
+      // ffsubsync runs ffmpeg with no format restriction, so refuse manifests before it sees them
+      if (!usingExternalRef && !(await isSupportedContainer(params.video))) {
+        return fail(`Not a supported video file: "${params.video}"`, 'Unsupported video file', 'Unsupported video file')
+      }
+      if (currentEngine.isCancelled()) {
+        return { success: false, cancelled: true }
+      }
+
       if (!params.sub || !fs.existsSync(params.sub)) {
         return fail(`Subtitle file does not exist or cannot be accessed: "${params.sub}"`, 'Subtitle file not found', 'Subtitle file not found')
       }
@@ -1109,6 +1117,12 @@ app.whenReady().then(() => {
   ipcMain.handle('updater:restartAndInstall', () => {
     restartAndInstallApp()
     return true
+  })
+
+  // Kill running jobs on quit, so their temp audio is not left behind
+  app.on('will-quit', () => {
+    activeSyncEngine?.cancel()
+    cancelSubtitleGeneration()
   })
 
   createWindow()

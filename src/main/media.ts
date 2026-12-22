@@ -38,80 +38,50 @@ export interface VideoSyncDetails {
 export function findBinary(name: string): string | null {
   const exeName = process.platform === 'win32' ? `${name}.exe` : name
 
-  const searchLocations: string[] = []
-
-  // 1. Packaged resources path & execution directories (Installer, Unpacked, Portable)
-  if (process.resourcesPath) {
-    searchLocations.push(join(process.resourcesPath, 'bin', exeName))
-    searchLocations.push(join(process.resourcesPath, exeName))
+  // Installed and portable builds run only the bundled engines: anywhere else could hold a planted program
+  if (app.isPackaged) {
+    const bundled = join(process.resourcesPath, 'bin', exeName)
+    return fs.existsSync(bundled) ? bundled : null
   }
 
-  try {
-    const exeDir = dirname(app.getPath('exe'))
-    searchLocations.push(join(exeDir, 'bin', exeName))
-    searchLocations.push(join(exeDir, 'resources', 'bin', exeName))
-    searchLocations.push(join(exeDir, exeName))
-  } catch {}
-
-  const portableDir = process.env.PORTABLE_EXECUTABLE_DIR
-  if (portableDir) {
-    searchLocations.push(join(portableDir, 'bin', exeName))
-    searchLocations.push(join(portableDir, 'resources', 'bin', exeName))
-    searchLocations.push(join(portableDir, exeName))
-  }
-
-  // 2. Local workspace / dev mode bin folder
-  try {
-    searchLocations.push(join(app.getAppPath(), 'bin', exeName))
-  } catch {}
-  searchLocations.push(join(__dirname, '../../bin', exeName))
-  searchLocations.push(join(process.cwd(), 'bin', exeName))
-
-  // 3. Common Windows paths
-  if (process.platform === 'win32') {
-    searchLocations.push(join('C:\\Program Files\\FFmpeg\\bin', exeName))
-    searchLocations.push(join('C:\\ffmpeg\\bin', exeName))
-    const localAppData = process.env.LOCALAPPDATA
-    if (localAppData) {
-      searchLocations.push(join(localAppData, 'Microsoft', 'WinGet', 'Links', exeName))
-    }
-  }
-
-  for (const loc of searchLocations) {
-    if (fs.existsSync(loc)) {
-      return resolve(loc)
-    }
-  }
-
-  // 4. System PATH check
+  // Dev mode: the workspace bin folder, then PATH
+  const searchLocations = [join(app.getAppPath(), 'bin', exeName), join(__dirname, '../../bin', exeName)]
   const pathDirs = (process.env.PATH || '').split(process.platform === 'win32' ? ';' : ':')
   for (const dir of pathDirs) {
-    const candidate = join(dir.trim(), exeName)
-    if (fs.existsSync(candidate)) {
-      return candidate
-    }
+    if (dir.trim()) searchLocations.push(join(dir.trim(), exeName))
   }
 
-  return null
+  const found = searchLocations.find((loc) => fs.existsSync(loc))
+  return found ? resolve(found) : null
+}
+
+/** A missing bundled engine must fail to start, never fall back to a bare name Windows would search for. */
+function enginePath(name: string): string {
+  return findBinary(name) || (app.isPackaged ? join(process.resourcesPath, 'bin', `${name}.exe`) : name)
 }
 
 export function getFfmpegPath(): string {
-  return findBinary('ffmpeg') || 'ffmpeg'
+  return enginePath('ffmpeg')
 }
 
 export function getFfsubsyncPath(): string {
-  return findBinary('ffsubsync') || 'ffsubsync'
+  return enginePath('ffsubsync')
 }
 
-export function getFfprobePath(): string | null {
-  const ffmpeg = findBinary('ffmpeg')
-  if (ffmpeg) {
-    const probeNextToFfmpeg = join(dirname(ffmpeg), process.platform === 'win32' ? 'ffprobe.exe' : 'ffprobe')
-    if (fs.existsSync(probeNextToFfmpeg)) {
-      return probeNextToFfmpeg
-    }
+// F9/F11: real containers only, so a manifest renamed .mp4/.mkv (DASH, HLS, concat) cannot make ffmpeg open other paths
+export const INPUT_FORMAT_ARGS = [
+  '-format_whitelist',
+  'matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,avi,mpegts,mpeg,mpegvideo,flv,live_flv,asf,ogg'
+]
+
+/** True when ffmpeg can open the file as one of the allowed containers; checked before ffsubsync reads it. */
+export async function isSupportedContainer(videoPath: string): Promise<boolean> {
+  try {
+    const out = await runProcessCapture(getFfmpegPath(), [...INPUT_FORMAT_ARGS, '-i', videoPath])
+    return out.includes('Input #0')
+  } catch {
+    return false
   }
-  return findBinary('ffprobe')
 }
 
 export async function probeVideoFile(videoPath: string): Promise<{
@@ -134,132 +104,23 @@ export async function probeVideoFile(videoPath: string): Promise<{
     }
   }
 
-  let probeRes: {
-    tracks: AudioTrackInfo[]
-    subtitleTracks: SubtitleTrackInfo[]
-    details: VideoSyncDetails
-  } | null = null
-
-  const ffprobe = getFfprobePath()
-
-  if (ffprobe) {
-    try {
-      const jsonStr = await runProcessCapture(ffprobe, [
-        '-v', 'quiet',
-        '-print_format', 'json',
-        '-show_format',
-        '-show_streams',
-        videoPath
-      ])
-      const data = JSON.parse(jsonStr)
-      probeRes = parseProbeJson(data)
-    } catch (e) {
-      console.warn('ffprobe JSON parse failed, falling back to ffmpeg -i:', e)
-    }
+  try {
+    const stderrOutput = await runProcessCapture(getFfmpegPath(), [...INPUT_FORMAT_ARGS, '-i', videoPath])
+    return parseFfmpegStderr(stderrOutput)
+  } catch (e) {
+    console.warn('ffmpeg -i probe failed:', e)
   }
-
-  // Fallback / Supplementary: If ffprobe wasn't available or found 0 subtitle tracks, probe with ffmpeg -i
-  if (!probeRes || probeRes.subtitleTracks.length === 0) {
-    try {
-      const ffmpeg = getFfmpegPath()
-      const stderrOutput = await runProcessCapture(ffmpeg, ['-i', videoPath], true)
-      const stderrRes = parseFfmpegStderr(stderrOutput)
-
-      if (!probeRes) {
-        probeRes = stderrRes
-      } else if (stderrRes.subtitleTracks.length > 0) {
-        // Merge subtitle tracks found by ffmpeg stderr into probeRes
-        probeRes.subtitleTracks = stderrRes.subtitleTracks
-        probeRes.details.subtitleCount = stderrRes.subtitleTracks.length
-      }
-    } catch (e) {
-      console.warn('ffmpeg -i fallback probe failed:', e)
-    }
-  }
-
-  return (
-    probeRes || {
-      tracks: [],
-      subtitleTracks: [],
-      details: {
-        fps: null,
-        duration: '',
-        durationSec: null,
-        resolution: '',
-        audioCount: 0,
-        subtitleCount: 0
-      }
-    }
-  )
-}
-
-function parseProbeJson(data: any): {
-  tracks: AudioTrackInfo[]
-  subtitleTracks: SubtitleTrackInfo[]
-  details: VideoSyncDetails
-} {
-  const streams = data.streams || []
-  const format = data.format || {}
-
-  let fps: number | null = null
-  let resolution = ''
-  let durationSec = parseFloat(format.duration || '0') || null
-  const tracks: AudioTrackInfo[] = []
-  const subtitleTracks: SubtitleTrackInfo[] = []
-
-  let audioIdx = 0
-  let subIdx = 0
-  for (const s of streams) {
-    const codecType = (s.codec_type || '').toLowerCase()
-    if (codecType === 'video' && !resolution) {
-      if (s.width && s.height) {
-        resolution = `${s.width}x${s.height}`
-      }
-      if (s.r_frame_rate) {
-        const [num, den] = s.r_frame_rate.split('/').map(Number)
-        if (num && den && den !== 0) {
-          fps = Math.round((num / den) * 1000) / 1000
-        }
-      }
-    } else if (codecType === 'audio') {
-      const tags = s.tags || {}
-      tracks.push({
-        index: audioIdx++,
-        codec: (s.codec_name || 'unknown').toUpperCase(),
-        language: tags.language || tags.LANGUAGE || 'und',
-        title: tags.title || tags.TITLE || '',
-        channels: s.channels || 2
-      })
-    } else if (codecType === 'subtitle' || codecType === 'text' || codecType === 'timed_text') {
-      const tags = s.tags || {}
-      const disposition = s.disposition || {}
-      const codec = (s.codec_name || 'unknown').toLowerCase()
-      const isBitmap = ['hdmv_pgs_subtitle', 'pgssub', 'dvd_subtitle', 'dvdsub', 'xsub', 'dvb_subtitle', 'dvbsub'].includes(codec)
-      subtitleTracks.push({
-        index: subIdx++,
-        streamIndex: typeof s.index === 'number' ? s.index : subIdx - 1,
-        codec,
-        language: tags.language || tags.LANGUAGE || 'und',
-        title: tags.title || tags.TITLE || '',
-        isDefault: Boolean(disposition.default),
-        isForced: Boolean(disposition.forced),
-        isText: !isBitmap
-      })
-    }
-  }
-
-  const durationStr = durationSec ? formatDuration(durationSec) : ''
 
   return {
-    tracks,
-    subtitleTracks,
+    tracks: [],
+    subtitleTracks: [],
     details: {
-      fps,
-      duration: durationStr,
-      durationSec,
-      resolution,
-      audioCount: tracks.length,
-      subtitleCount: subtitleTracks.length
+      fps: null,
+      duration: '',
+      durationSec: null,
+      resolution: '',
+      audioCount: 0,
+      subtitleCount: 0
     }
   }
 }
@@ -383,14 +244,10 @@ function parseFfmpegStderr(stderr: string): {
   }
 }
 
-function formatDuration(sec: number): string {
-  const h = Math.floor(sec / 3600)
-  const m = Math.floor((sec % 3600) / 60)
-  const s = Math.floor(sec % 60)
-  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
-}
+const PROBE_TIMEOUT_MS = 30_000
 
-function runProcessCapture(bin: string, args: string[], captureStderr = false): Promise<string> {
+/** Runs ffmpeg and resolves with its stderr; a probe that never ends is killed. */
+function runProcessCapture(bin: string, args: string[]): Promise<string> {
   return new Promise((resolve, reject) => {
     const binDir = dirname(bin)
     const augmentedPath = [
@@ -406,23 +263,24 @@ function runProcessCapture(bin: string, args: string[], captureStderr = false): 
         PATH: augmentedPath
       }
     })
-    let stdout = ''
     let stderr = ''
+    const timer = setTimeout(() => {
+      killProcessTree(proc)
+      reject(new Error('Probing the video timed out.'))
+    }, PROBE_TIMEOUT_MS)
 
-    proc.stdout?.on('data', (d) => (stdout += d.toString('utf-8')))
+    proc.stdout?.resume()
     proc.stderr?.on('data', (d) => (stderr += d.toString('utf-8')))
 
-    proc.on('close', (code) => {
-      if (captureStderr) {
-        resolve(stderr)
-      } else if (code === 0) {
-        resolve(stdout)
-      } else {
-        resolve(stdout || stderr)
-      }
+    proc.on('close', () => {
+      clearTimeout(timer)
+      resolve(stderr)
     })
 
-    proc.on('error', (err) => reject(err))
+    proc.on('error', (err) => {
+      clearTimeout(timer)
+      reject(err)
+    })
   })
 }
 
@@ -499,6 +357,11 @@ export function getSubtitleSyncDetails(subPath: string, cues: SrtCue[], content:
   }
 }
 
+/** Absolute path of a Windows tool: a bare name is looked up in the current directory first. */
+export function system32(exe: string): string {
+  return join(process.env.SystemRoot || 'C:\\Windows', 'System32', exe)
+}
+
 /**
  * Forcibly kill a process and its entire child process tree (on Windows using taskkill /T /F).
  * Ensures that spawned tools like ffmpeg, ffsubsync, whisper, and their child processes
@@ -510,7 +373,7 @@ export function killProcessTree(proc: ChildProcess | null | undefined): void {
   if (pid) {
     if (process.platform === 'win32') {
       try {
-        execFileSync('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
+        execFileSync(system32('taskkill.exe'), ['/pid', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
       } catch {}
     } else {
       try {

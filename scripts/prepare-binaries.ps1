@@ -27,7 +27,7 @@ $FfmpegUrls = @(
 $FfmpegSha256 = "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd"
 $WhisperUrl = "https://github.com/ggml-org/whisper.cpp/releases/download/b5454/whisper-bin-x64.zip"
 $WhisperSha256 = "6ba69e3482d7826214f90a6a9c84ca07782aec1e1d0c6a7c30c994fd5d816ccb"
-$PythonPackages = @("ffsubsync==0.5.1", "pyinstaller==6.22.3", "auditok==0.5.2", "webrtcvad-wheels==2.0.14.post1")
+# Python packages are pinned with hashes, dependencies included, in scripts\requirements*.txt
 
 function Test-Sha256([string]$Path, [string]$Expected) {
     $actual = (Get-FileHash -Path $Path -Algorithm SHA256).Hash.ToLower()
@@ -107,8 +107,11 @@ if (Test-Path $ffsubsyncPath) {
 if ($needFfsubsync) {
     Write-Host "[...] Compiling standalone ffsubsync.exe with PyInstaller..." -ForegroundColor Yellow
     
-    python -m pip install --upgrade pip --quiet --no-warn-script-location
-    python -m pip install @PythonPackages --quiet --no-warn-script-location
+    # No build isolation: pip would fetch unhashed build tools for the source-only packages
+    foreach ($req in "requirements-build.txt", "requirements.txt") {
+        python -m pip install --require-hashes --no-build-isolation -r (Join-Path $PSScriptRoot $req) --quiet --no-warn-script-location
+        if ($LASTEXITCODE -ne 0) { throw "pip install of $req failed." }
+    }
     
     $hooksDir = Join-Path $workspaceRoot "pyinstaller_hooks"
     if (-not (Test-Path $hooksDir)) {

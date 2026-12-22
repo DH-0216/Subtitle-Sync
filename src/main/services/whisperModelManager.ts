@@ -122,9 +122,12 @@ const FALLBACK_MODELS_CATALOG: Array<{ id: string; filename: string; sizeBytes: 
 let cachedRemoteModels: Array<{ id: string; filename: string; sizeBytes: number }> | null = null
 let cachedModelsFetchTime = 0
 
+// Model names are plain file names: no separators, '?' or '#' that would change the save path or download URL
+const SAFE_MODEL_NAME = /^[A-Za-z0-9._-]+$/
+
 export function getWhisperModelPath(quality: string): string | null {
   const clean = (quality || '').trim()
-  if (!clean) return null
+  if (!SAFE_MODEL_NAME.test(clean)) return null
 
   const candidates: string[] = []
   if (clean.endsWith('.bin') || clean.endsWith('.gguf')) {
@@ -345,6 +348,7 @@ export async function downloadWhisperModel(
     : quality.startsWith('ggml-')
       ? `${quality}.bin`
       : `ggml-${quality}.bin`
+  if (!SAFE_MODEL_NAME.test(modelName)) throw new Error('Invalid model name.')
   const targetPath = join(getModelsDir(), modelName)
   const tempPath = `${targetPath}.part`
 

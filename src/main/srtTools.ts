@@ -825,8 +825,13 @@ export function removeHallucinationLoops(cues: SrtCue[]): SrtCue[] {
  * if a file already exists at targetPath.
  * Example: "movie.sinhala.translated.srt" -> "movie.sinhala.translated (1).srt"
  */
+export function pathTaken(filePath: string): boolean {
+  // lstat, not existsSync: a dangling symlink counts as taken, or writing would follow it
+  return fs.lstatSync(filePath, { throwIfNoEntry: false }) !== undefined
+}
+
 export function getUniqueFilePath(targetPath: string): string {
-  if (!fs.existsSync(targetPath)) {
+  if (!pathTaken(targetPath)) {
     return targetPath
   }
   const ext = path.extname(targetPath)
@@ -835,7 +840,7 @@ export function getUniqueFilePath(targetPath: string): string {
 
   let counter = 1
   let candidate = path.join(dir, `${base} (${counter})${ext}`)
-  while (fs.existsSync(candidate)) {
+  while (pathTaken(candidate)) {
     counter++
     candidate = path.join(dir, `${base} (${counter})${ext}`)
   }

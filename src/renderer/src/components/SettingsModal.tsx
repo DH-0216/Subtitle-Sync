@@ -105,8 +105,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = (props) => {
                   state.setVerifyStatus(null);
                   state.setAvailableModels([]);
                   state.setDraftModel("auto");
-                  if (state.draftApiKey.trim()) {
-                    state.handleFetchModels(newProvider, state.draftApiKey.trim(), true);
+                  // A key belongs to one provider: never carry it over to the other company
+                  const key = newProvider === state.savedProvider ? state.savedApiKey : "";
+                  state.setDraftApiKey(key);
+                  if (key.trim()) {
+                    state.handleFetchModels(newProvider, key.trim(), true);
                   }
                 }}
                 draftApiKey={state.draftApiKey}

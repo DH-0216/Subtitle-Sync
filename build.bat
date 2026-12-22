@@ -122,7 +122,14 @@ if %errorlevel% neq 0 (
 )
 
 echo [INFO] Compiling standalone ffsubsync.exe with PyInstaller...
-python -m pip install ffsubsync==0.5.1 pyinstaller==6.22.3 auditok==0.5.2 webrtcvad-wheels==2.0.14.post1 --quiet --no-warn-script-location
+:: Hash-pinned packages. No build isolation: pip would fetch unhashed build tools for the source-only ones
+for %%R in (requirements-build.txt requirements.txt) do (
+    python -m pip install --require-hashes --no-build-isolation -r "scripts\%%R" --quiet --no-warn-script-location
+    if errorlevel 1 (
+        echo [WARNING] pip install of scripts\%%R failed. The lock files are made for Python 3.11.
+        goto :check_whisper
+    )
+)
 
 if not exist "pyinstaller_hooks" mkdir "pyinstaller_hooks"
 (

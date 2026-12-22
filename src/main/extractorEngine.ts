@@ -7,8 +7,9 @@ import { spawn, ChildProcess } from 'child_process'
 import { join, dirname, basename, extname, resolve } from 'path'
 import * as fs from 'fs'
 import { app } from 'electron'
-import { getFfmpegPath, SubtitleTrackInfo, killProcessTree } from './media'
-import { parseSrt, formatHms } from './srtTools'
+import { getFfmpegPath, SubtitleTrackInfo, killProcessTree, INPUT_FORMAT_ARGS } from './media'
+import { MAX_SRT_BYTES } from './limits'
+import { parseSrt, formatHms, getUniqueFilePath } from './srtTools'
 import { cleanPathString } from '@shared/fileSanitizer'
 
 let activeExtractProcess: ChildProcess | null = null
@@ -105,7 +106,7 @@ export function buildDefaultSrtOutputPath(
 
   // Add language tag (e.g. 'eng', 'spa', 'und')
   const cleanLang = (track.language || '').toLowerCase().trim()
-  if (cleanLang && cleanLang !== 'und') {
+  if (/^[a-z0-9-]{1,35}$/.test(cleanLang) && cleanLang !== 'und') {
     parts.push(cleanLang)
   } else {
     parts.push(`track${track.index + 1}`)
@@ -121,18 +122,8 @@ export function buildDefaultSrtOutputPath(
     parts.push('forced')
   }
 
-  let fileName = `${parts.join('.')}.srt`
-  let fullPath = join(targetDir, fileName)
-
   // Avoid unintended overwrite if file exists with identical name
-  let counter = 1
-  while (fs.existsSync(fullPath)) {
-    fileName = `${parts.join('.')} (${counter}).srt`
-    fullPath = join(targetDir, fileName)
-    counter++
-  }
-
-  return fullPath
+  return getUniqueFilePath(join(targetDir, `${parts.join('.')}.srt`))
 }
 
 /**
@@ -183,13 +174,20 @@ async function extractTrack(
 
   const ffmpegArgs = [
     '-y',
+    ...INPUT_FORMAT_ARGS,
     '-i', videoPath,
     '-map', `0:${track.streamIndex}`,
     '-c:s', 'srt',
+    '-fs', String(MAX_SRT_BYTES),
     outPath
   ]
 
   activeExtractOutputPath = outPath
+  // A failed run removes only a file it created itself
+  const outExisted = fs.existsSync(outPath)
+  const removePartialOutput = () => {
+    if (!outExisted) fs.rmSync(outPath, { force: true })
+  }
 
   if (isExtractionCancelled) {
     if (fs.existsSync(outPath)) {
@@ -271,6 +269,7 @@ async function extractTrack(
     }
 
     if (exitCode !== 0 || !fs.existsSync(outPath)) {
+      removePartialOutput()
       return {
         success: false,
         trackIndex: track.index,
@@ -279,6 +278,12 @@ async function extractTrack(
         title: track.title,
         error: `FFmpeg failed with exit code ${exitCode}. Ensure the subtitle track contains text subtitles.`
       }
+    }
+
+    // Reaching the cap means ffmpeg cut the track off
+    if (fs.statSync(outPath).size >= MAX_SRT_BYTES) {
+      fs.rmSync(outPath, { force: true })
+      throw new Error('The subtitle track is too large to extract.')
     }
 
     // Read extracted file and optional tag cleanup
@@ -311,6 +316,7 @@ async function extractTrack(
       durationStr
     }
   } catch (err: any) {
+    removePartialOutput()
     return {
       success: false,
       trackIndex: track.index,

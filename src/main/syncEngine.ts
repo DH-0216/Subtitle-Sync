@@ -6,8 +6,10 @@ import { spawn, ChildProcess } from 'child_process'
 import * as fs from 'fs'
 import * as os from 'os'
 import { join, dirname } from 'path'
-import { getFfsubsyncPath, getFfmpegPath, killProcessTree, probeVideoFile } from './media'
+import { MAX_WAV_BYTES } from './limits'
+import { getFfsubsyncPath, getFfmpegPath, killProcessTree, probeVideoFile, INPUT_FORMAT_ARGS } from './media'
 import {
+  pathTaken,
   sanitizeOutputSrt,
   parseSrt,
   writeSrt,
@@ -84,6 +86,8 @@ export class SyncEngine {
     private onProgress: ProgressCallback = () => {}
   ) {}
 
+  private tempDir: string | null = null
+
   public cancel(): void {
     this.cancelled = true
     const proc = this.currentProc
@@ -95,6 +99,11 @@ export class SyncEngine {
       const res = this.pendingPassResolve
       this.pendingPassResolve = null
       res({ code: -1, score: null, offsetSec: null, splitSegments: [] })
+    }
+    if (this.tempDir) {
+      try {
+        fs.rmSync(this.tempDir, { recursive: true, force: true })
+      } catch (e) {}
     }
     // Delete any partial output file if it was created on disk
     if (this.currentOut && fs.existsSync(this.currentOut)) {
@@ -141,7 +150,8 @@ export class SyncEngine {
         process.env.PATH || ''
       ].filter(Boolean).join(process.platform === 'win32' ? ';' : ':')
 
-      const args = this.buildArgs(video, sub, out, extra)
+      // --ffmpeg-path keeps ffsubsync from searching PATH for ffmpeg/ffprobe
+      const args = this.buildArgs(video, sub, out, ffmpegDir === '.' ? extra : [...extra, '--ffmpeg-path', ffmpegDir])
 
       const proc = spawn(ffsubsync, args, {
         windowsHide: true,
@@ -334,6 +344,7 @@ export class SyncEngine {
     }
 
     const tempDir = fs.mkdtempSync(join(os.tmpdir(), 'subsync_smart_'))
+    this.tempDir = tempDir
     const passes = options.referenceSubPath
       ? [
           { name: 'Base search', flags: [] as string[], reuseSpeech: false },
@@ -351,7 +362,7 @@ export class SyncEngine {
     // the video) and the passes using the same detector read that file instead of decoding the movie again.
     // Skipped if a file with that name already exists, so a user's own file is never overwritten or moved.
     const videoNpzPath = !options.referenceSubPath && options.video ? options.video.replace(/\.[^./\\]+$/, '') + '.npz' : ''
-    let serializeSpeech = Boolean(videoNpzPath) && !fs.existsSync(videoNpzPath)
+    let serializeSpeech = Boolean(videoNpzPath) && !pathTaken(videoNpzPath)
     const createdVideoNpz = serializeSpeech
     let speechCachePath: string | null = null
     const extraWithoutStream = options.subFps ? ['--sub-fps', String(options.subFps)] : []
@@ -456,17 +467,19 @@ export class SyncEngine {
         }
         const ffmpeg = getFfmpegPath()
         const mapStream = trackIndex !== undefined && trackIndex !== null ? `0:a:${trackIndex}` : '0:a:0'
-        const args = ['-y', '-i', video, '-map', mapStream, '-vn', '-ar', '16000']
+        const args = ['-y', ...INPUT_FORMAT_ARGS, '-i', video, '-map', mapStream, '-vn', '-ar', '16000']
         if (useCenterPan) {
           args.push('-af', 'pan=mono|c0=0.7*FC+0.3*FL+0.3*FR')
         } else {
           args.push('-ac', '1')
         }
-        args.push('-f', 'wav', outWavPath)
+        args.push('-fs', String(MAX_WAV_BYTES), '-f', 'wav', outWavPath)
 
         const proc = spawn(ffmpeg, args, {
           windowsHide: true,
-          cwd: dirname(ffmpeg)
+          cwd: dirname(ffmpeg),
+          // Nothing reads the output; an undrained pipe would stall ffmpeg
+          stdio: 'ignore'
         })
         this.currentProc = proc
 
@@ -474,7 +487,9 @@ export class SyncEngine {
           if (this.currentProc === proc) {
             this.currentProc = null
           }
-          resolve(!this.cancelled && code === 0 && fs.existsSync(outWavPath) && fs.statSync(outWavPath).size > 44)
+          const size = code === 0 && fs.existsSync(outWavPath) ? fs.statSync(outWavPath).size : 0
+          // Reaching the cap means the audio was cut off
+          resolve(!this.cancelled && size > 44 && size < MAX_WAV_BYTES)
         })
 
         proc.on('error', () => {
@@ -507,6 +522,7 @@ export class SyncEngine {
     this.onProgress(5, isRefSub ? 'Pass 1/2: Finding global alignment anchor...' : 'Preparing dialogue audio...')
 
     const tempDir = fs.mkdtempSync(join(os.tmpdir(), 'subsync_split_'))
+    this.tempDir = tempDir
     const pass1Out = join(tempDir, 'pass1.srt')
     const pass2In = join(tempDir, 'pass2_in.srt')
     const pass2Out = join(tempDir, 'pass2_out.srt')
