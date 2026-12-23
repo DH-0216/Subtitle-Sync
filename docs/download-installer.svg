@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="270" height="68" viewBox="0 0 270 68" role="img" aria-label="Download Windows Installer">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#3B82F6"/>
+      <stop offset="1" stop-color="#1D4ED8"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="268" height="66" rx="16" fill="url(#bg)" stroke="#60A5FA" stroke-width="1.5"/>
+  <g fill="#FFFFFF">
+    <rect x="24" y="22" width="11" height="11" rx="1.5"/>
+    <rect x="37" y="22" width="11" height="11" rx="1.5"/>
+    <rect x="24" y="35" width="11" height="11" rx="1.5"/>
+    <rect x="37" y="35" width="11" height="11" rx="1.5"/>
+  </g>
+  <g font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif">
+    <text x="64" y="28" font-size="12" fill="#DBEAFE">Download for Windows</text>
+    <text x="64" y="49" font-size="18" font-weight="600" fill="#FFFFFF">Windows Installer</text>
+  </g>
+  <path d="M238 25v14m-6-6 6 6 6-6M231 45h14" fill="none" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

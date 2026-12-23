@@ -22,11 +22,11 @@
 
 <p align="center">
   <a href="https://github.com/DH-0216/Subtitle-Sync/releases/latest/download/SubtitleSync-Setup.exe">
-    <img src="https://img.shields.io/badge/⬇️%20Download-Windows%20Installer-blue?style=for-the-badge&logo=windows" alt="Download Windows Installer">
+    <img src="docs/download-installer.svg" alt="Download Windows Installer" width="220">
   </a>
   &nbsp;&nbsp;
   <a href="https://github.com/DH-0216/Subtitle-Sync/releases/latest/download/SubtitleSync-Portable.exe">
-    <img src="https://img.shields.io/badge/⬇️%20Download-Portable%20(.exe)-6C5CE7?style=for-the-badge&logo=windows" alt="Download Portable">
+    <img src="docs/download-portable.svg" alt="Download Portable (.exe)" width="220">
   </a>
 </p>
 
