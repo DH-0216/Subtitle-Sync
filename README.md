@@ -18,12 +18,35 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-blue.svg" alt="License: GPL v3"></a>
 </p>
 
+<br>
+
+<p align="center">
+  <a href="https://github.com/DH-0216/Subtitle-Sync/releases/latest/download/SubtitleSync-Setup.exe">
+    <img src="docs/download-installer.svg" alt="Download Windows Installer" width="220">
+  </a>
+  &nbsp;&nbsp;
+  <a href="https://github.com/DH-0216/Subtitle-Sync/releases/latest/download/SubtitleSync-Portable.exe">
+    <img src="docs/download-portable.svg" alt="Download Portable (.exe)" width="220">
+  </a>
+</p>
+
 <p align="center">
   <img src="app_preview.png" alt="Subtitle Sync Studio Interface" width="800">
 </p>
 
 > [!IMPORTANT]
 > **100% Free & Open Source:** Subtitle Sync Studio is completely free. If you paid or were charged money for this software on any marketplace (e.g. Microsoft Store, Gumroad, eBay, Etsy), you were scammed. Please request an immediate refund and download the official version for free from [GitHub](https://github.com/DH-0216/Subtitle-Sync).
+
+---
+
+## 🚀 Quick Start (Download)
+
+Download the latest version directly or pick your package from the [**GitHub Releases**](https://github.com/DH-0216/Subtitle-Sync/releases/latest) page:
+
+| Package | File | Direct Download | Description |
+| :--- | :--- | :--- | :--- |
+| **Windows Installer** *(Recommended)* | **`SubtitleSync-Setup.exe`** | [**Download Setup**](https://github.com/DH-0216/Subtitle-Sync/releases/latest/download/SubtitleSync-Setup.exe) | Standard setup wizard. Installs to Program Files, adds Start Menu & Desktop shortcuts, includes standard uninstaller, and sets up FFmpeg offline. |
+| **Portable Version** | **`SubtitleSync-Portable.exe`** | [**Download Portable**](https://github.com/DH-0216/Subtitle-Sync/releases/latest/download/SubtitleSync-Portable.exe) | Standalone single `.exe`. Zero installation required. If FFmpeg is missing, prompts with an in-app 1-click auto-setup button. |
 
 ---
 
@@ -48,27 +71,6 @@
 - **Embedded Activity Console**: View speech alignment and transcription progress in real time with detailed exit reports.
 - **Direct Output Access**: Quickly open the destination folder containing your output subtitles with one click.
 - **Standalone Portable App**: Available as a single double-clickable Windows `.exe` with zero installation required.
-
----
-
-## 🚀 Quick Start (Download)
-
-Download the latest version directly or pick your package from the [**GitHub Releases**](https://github.com/DH-0216/Subtitle-Sync/releases/latest) page:
-
-<p align="center">
-  <a href="https://github.com/DH-0216/Subtitle-Sync/releases/latest/download/SubtitleSync-Setup.exe">
-    <img src="https://img.shields.io/badge/⬇️%20Download-Windows%20Installer-blue?style=for-the-badge&logo=windows" alt="Download Windows Installer">
-  </a>
-  &nbsp;&nbsp;
-  <a href="https://github.com/DH-0216/Subtitle-Sync/releases/latest/download/SubtitleSync-Portable.exe">
-    <img src="https://img.shields.io/badge/⬇️%20Download-Portable%20(.exe)-6C5CE7?style=for-the-badge&logo=windows" alt="Download Portable">
-  </a>
-</p>
-
-| Package | File | Direct Download | Description |
-| :--- | :--- | :--- | :--- |
-| **Windows Installer** *(Recommended)* | **`SubtitleSync-Setup.exe`** | [**Download Setup**](https://github.com/DH-0216/Subtitle-Sync/releases/latest/download/SubtitleSync-Setup.exe) | Standard setup wizard. Installs to Program Files, adds Start Menu & Desktop shortcuts, includes standard uninstaller, and sets up FFmpeg offline. |
-| **Portable Version** | **`SubtitleSync-Portable.exe`** | [**Download Portable**](https://github.com/DH-0216/Subtitle-Sync/releases/latest/download/SubtitleSync-Portable.exe) | Standalone single `.exe`. Zero installation required. If FFmpeg is missing, prompts with an in-app 1-click auto-setup button. |
 
 ---
 
