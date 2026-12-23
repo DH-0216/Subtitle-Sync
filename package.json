@@ -1,6 +1,6 @@
 {
   "name": "subtitle-sync-studio",
-  "version": "2.4.4",
+  "version": "2.4.5",
   "description": "Subtitle Sync Studio - Modern Subtitle Synchronizer",
   "main": "./out/main/index.js",
   "author": "DH-0216",
@@ -50,7 +50,8 @@
       }
     ],
     "directories": {
-      "output": "dist"
+      "output": "dist",
+      "buildResources": "installer"
     },
     "files": [
       "out/**/*"
@@ -83,7 +84,8 @@
     },
     "nsis": {
       "oneClick": false,
-      "allowToChangeInstallationDirectory": false,
+      "allowToChangeInstallationDirectory": true,
+      "license": "LICENSE",
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
       "artifactName": "SubtitleSync-Setup.${ext}"
