@@ -1,6 +1,6 @@
 import { SrtCue } from '../srtTools'
 import {
-  cleanTranslationText,
+  partitionTranslatedCue,
   buildRequestSignal,
   splitIntoBatches,
   runTranslationBatches,
@@ -87,7 +87,7 @@ export async function translateCuesWithOpenAI(
           { role: 'system', content: instruction },
           { role: 'user', content: `${contextBlock}${promptText}` }
         ],
-        temperature: 0.3
+        temperature: AI_MODELS_CONFIG.TEMPERATURE
       })
     })
     if (!response.ok) return { ok: false, status: response.status, detail: await response.text() }
@@ -95,13 +95,19 @@ export async function translateCuesWithOpenAI(
     const data = await response.json()
     const content: string = data?.choices?.[0]?.message?.content || ''
     const lines: Record<number, string> = {}
+    const dirtyLines: Record<number, string> = {}
     for (const l of content.split('\n')) {
       const m = l.trim().match(/^\[(\d+)\]\s*(.*)$/)
       if (!m) continue
-      const text = cleanTranslationText(m[2], options?.targetLang)
-      if (text) lines[parseInt(m[1], 10)] = text
+      const idx = parseInt(m[1], 10)
+      const { clean, dirtyFallback } = partitionTranslatedCue(m[2], options?.targetLang)
+      if (clean) {
+        lines[idx] = clean
+      } else if (dirtyFallback) {
+        dirtyLines[idx] = dirtyFallback
+      }
     }
-    return { ok: true, lines }
+    return { ok: true, lines, dirtyLines }
   }
 
   const translateSingleBatch = (entry: TranslationBatch): Promise<SrtCue[]> => {

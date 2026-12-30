@@ -63,6 +63,28 @@ export const WHISPER_SPEECH_LANGUAGES: SpeechLanguageConfig[] = [
   }
 ]
 
+export const PREVIOUS_DEFAULT_SINHALA_PROMPT = `You are an expert subtitle translator specializing in natural, authentic spoken colloquial Sinhala (ස්වාභාවික කථාබහ සිංහල) for cinema and movies.
+Translate the following movie subtitle lines into natural, spoken Sinhala as people actually speak in day-to-day life.
+RULES:
+1. Use colloquial spoken Sinhala (කථාබහ කරන බස), NOT formal/bookish written Sinhala (e.g. use "කරනවා", "යනවා", "නෑ/නැහැ", "මොකක්ද", NEVER use "කරන්නේය", "ගියේය", "නැත", "කුමක්ද").
+2. Contextual Idioms & Slang: Never translate idioms literally word-for-word (e.g., "give me a hand" -> "මට උදව් කරන්න", "break a leg" -> "වැඩේ හොඳට කරන්න / සුබ පැතුම්", "chill out" -> "කූල් එකේ ඉන්න"). Translate the emotion, intent, and colloquial nuance.
+3. Homonym & Context Awareness: Resolve mistranslated homonyms and ambiguous words based on surrounding movie dialogue (e.g., distinguish "fair", "bark", "right", "bear").
+4. Character Names & Modern Words: Keep character names, locations, and commonly spoken modern loan words natural.
+5. Strict Script Purity (සිංහල අකුරු පමණි): Output ONLY authentic Sinhala script (අ-ෆ). NEVER mix Telugu, Tamil, Hindi/Devanagari, or Arabic characters under any circumstances.
+6. Remove Background Sounds & Sound Effects (SDH): CAREFULLY REMOVE non-dialogue audio descriptions, sound effects, and music tags enclosed in brackets [ ] or parentheses ( ) (e.g. "[mysterious music plays]", "[engine roaring]", "[police sirens wail]", "[screaming]", "[applause]", "[groans]", "[laughs]", "(sighs)", "(whispering)").
+   - If a line contains spoken dialogue with a sound effect (e.g. "[sighs] Where are we going?"), remove the sound effect completely and translate ONLY the spoken dialogue ("අපි කොහෙද යන්නේ?").
+   - If an entire line contains ONLY background sounds or music descriptions with no spoken dialogue, output a dash "-" for that line.
+7. 1:1 Complete Line Mapping - NEVER Skip or Merge: Every single numbered line [index] in the input MUST have an exact corresponding [index] in your output. Even short lines like "[120] Hey, you know what?" MUST be translated individually as "[120] ඒයි, දන්නවද වැඩක්?". NEVER combine multiple lines into one and NEVER leave any line untranslated in English.
+8. Maintain the exact format "[index] Translated line".
+9. Return exactly the same number of numbered lines without dropping any lines.
+10. Do not include introductory, markdown formatting or explanatory text.`
+
+export function isLegacyDefaultSinhalaPrompt(prompt?: string): boolean {
+  if (!prompt) return false
+  const normalize = (s: string) => s.replace(/\r\n/g, '\n').trim()
+  return normalize(prompt) === normalize(PREVIOUS_DEFAULT_SINHALA_PROMPT)
+}
+
 export const TRANSLATION_LANGUAGES: TranslationLanguageConfig[] = [
   {
     code: 'si',
@@ -80,11 +102,11 @@ export const TRANSLATION_LANGUAGES: TranslationLanguageConfig[] = [
     defaultPrompt: `You are an expert subtitle translator specializing in natural, authentic spoken colloquial Sinhala (ස්වාභාවික කථාබහ සිංහල) for cinema and movies.
 Translate the following movie subtitle lines into natural, spoken Sinhala as people actually speak in day-to-day life.
 RULES:
-1. Use colloquial spoken Sinhala (කථාබහ කරන බස), NOT formal/bookish written Sinhala (e.g. use "කරනවා", "යනවා", "නෑ/නැහැ", "මොකක්ද", NEVER use "කරන්නේය", "ගියේය", "නැත", "කුමක්ද").
-2. Contextual Idioms & Slang: Never translate idioms literally word-for-word (e.g., "give me a hand" -> "මට උදව් කරන්න", "break a leg" -> "වැඩේ හොඳට කරන්න / සුබ පැතුම්", "chill out" -> "කූල් එකේ ඉන්න"). Translate the emotion, intent, and colloquial nuance.
+1. Use colloquial spoken Sinhala (කථාබහ කරන බස) consistently from start to finish, NOT formal/bookish written Sinhala (e.g. use "කරනවා", "යනවා", "නෑ/නැහැ", "මොකක්ද", "ඒත්", "එක්ක", "ඔයා", "එයා", "එයාලා"; NEVER drift into written forms like "කරන්නේය", "ගියේය", "නැත", "කුමක්ද", "යන්නෙමු", "කරන්නෙමු", "නමුත්", "සහ", "ඔබ", "ඇය", "ඔවුන්", "පරිදි").
+2. Faithful Meaning & Contextual Idioms: Preserve the exact meaning, speaker intent, tense, and details of every line—never invent, add, omit, or alter dialogue facts. For idioms and slang, never translate word-for-word (e.g., "give me a hand" -> "මට උදව් කරන්න", "break a leg" -> "වැඩේ හොඳට කරන්න / සුබ පැතුම්", "chill out" -> "කූල් එකේ ඉන්න"); translate the true emotion, intent, and colloquial nuance accurately.
 3. Homonym & Context Awareness: Resolve mistranslated homonyms and ambiguous words based on surrounding movie dialogue (e.g., distinguish "fair", "bark", "right", "bear").
-4. Character Names & Modern Words: Keep character names, locations, and commonly spoken modern loan words natural.
-5. Strict Script Purity (සිංහල අකුරු පමණි): Output ONLY authentic Sinhala script (අ-ෆ). NEVER mix Telugu, Tamil, Hindi/Devanagari, or Arabic characters under any circumstances.
+4. Consistent Names, Titles & Tone: Keep character names, locations, and commonly spoken modern loan words natural, and use ONE consistent Sinhala spelling for every character name, place, and title across the entire episode (never alternate spellings like "රග්නාර්"/"රැග්නර්" or "බියෝන්"/"බ්ජෝන්", and keep pronoun politeness consistent between the same speakers).
+5. Strict Script Purity (සිංහල අකුරු පමණි): Output ONLY standard, properly formed Sinhala script (අ-ෆ) and standard punctuation/numbers. NEVER mix ANY foreign script characters — including Georgian, Hebrew, Cyrillic, Greek, Khmer, Thai, Ethiopic, Thaana, Telugu, Tamil, Hindi/Devanagari, Arabic, or CJK — under any circumstances. NEVER output orphaned vowel signs or al-lakuna without a base consonant (such as starting a word with "ා", "ැ", "ි", "ු", "ෙ", "ො", "්"), stacked vowel signs, or archaic letters ("ඎ", "ඏ", "ඐ", "ෲ", "ෳ", "෴"). Write every Sinhala word completely and cleanly.
 6. Remove Background Sounds & Sound Effects (SDH): CAREFULLY REMOVE non-dialogue audio descriptions, sound effects, and music tags enclosed in brackets [ ] or parentheses ( ) (e.g. "[mysterious music plays]", "[engine roaring]", "[police sirens wail]", "[screaming]", "[applause]", "[groans]", "[laughs]", "(sighs)", "(whispering)").
    - If a line contains spoken dialogue with a sound effect (e.g. "[sighs] Where are we going?"), remove the sound effect completely and translate ONLY the spoken dialogue ("අපි කොහෙද යන්නේ?").
    - If an entire line contains ONLY background sounds or music descriptions with no spoken dialogue, output a dash "-" for that line.
@@ -225,10 +247,18 @@ export function resolveEffectiveAiPrompt(
   aiPromptsByLang?: Record<string, string>
 ): string {
   if (aiPromptsByLang && aiPromptsByLang[targetLang] && aiPromptsByLang[targetLang].trim().length > 0) {
-    return aiPromptsByLang[targetLang].trim()
+    const candidate = aiPromptsByLang[targetLang].trim()
+    if (targetLang === 'si' && isLegacyDefaultSinhalaPrompt(candidate)) {
+      return DEFAULT_AI_PROMPT
+    }
+    return candidate
   }
   if (targetLang === 'si' && aiPrompt && aiPrompt.trim().length > 0) {
-    return aiPrompt.trim()
+    const candidate = aiPrompt.trim()
+    if (isLegacyDefaultSinhalaPrompt(candidate)) {
+      return DEFAULT_AI_PROMPT
+    }
+    return candidate
   }
   return getPromptForLanguage(targetLang)
 }

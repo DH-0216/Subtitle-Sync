@@ -1,6 +1,6 @@
 import { create } from 'zustand'
 import { AiProviderId, GeminiThinkingLevel, isValidAiProvider, isValidGeminiThinkingLevel } from '@shared/aiModels'
-import { DEFAULT_AI_PROMPT } from '@shared/translationPrompts'
+import { DEFAULT_AI_PROMPT, isLegacyDefaultSinhalaPrompt } from '@shared/translationPrompts'
 import { SyncMode } from '../components/Step3Sync'
 import { ThemeMode, ThemeDefinition, resolveTheme, applyThemeToDocument } from '../theme'
 
@@ -176,14 +176,21 @@ export const useSettingsStore = create<SettingsState>((set, get) => {
           set({ aiThinkingLevel: s.aiThinkingLevel })
         }
         if (s.aiPrompt) {
-          if (!s.aiPrompt.includes('Background Sounds') && !s.aiPrompt.includes('SDH')) {
+          if (
+            (!s.aiPrompt.includes('Background Sounds') && !s.aiPrompt.includes('SDH')) ||
+            isLegacyDefaultSinhalaPrompt(s.aiPrompt)
+          ) {
             set({ aiPrompt: DEFAULT_AI_PROMPT })
           } else {
             set({ aiPrompt: s.aiPrompt })
           }
         }
         if (s.aiPromptsByLang && typeof s.aiPromptsByLang === 'object') {
-          set({ aiPromptsByLang: s.aiPromptsByLang })
+          const migratedPrompts = { ...s.aiPromptsByLang }
+          if (isLegacyDefaultSinhalaPrompt(migratedPrompts.si)) {
+            migratedPrompts.si = DEFAULT_AI_PROMPT
+          }
+          set({ aiPromptsByLang: migratedPrompts })
         }
       } catch (err) {
         console.warn('Failed to load settings from storage:', err)

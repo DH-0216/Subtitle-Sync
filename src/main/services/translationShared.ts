@@ -1,4 +1,4 @@
-import { SrtCue, sanitizeSinhalaScript } from '../srtTools'
+import { SrtCue, hasInvalidSinhalaScript, sanitizeSinhalaScript } from '../srtTools'
 import { AI_MODELS_CONFIG } from '@shared/aiModels'
 
 /** Code shared by the Gemini and OpenAI translators. */
@@ -9,6 +9,25 @@ export function cleanTranslationText(text: string, targetLang?: string): string 
     return sanitizeSinhalaScript(text.trim())
   }
   return text.replace(/[ \t]{2,}/g, ' ').trim()
+}
+
+/**
+ * Validates one translated cue for target-script purity. When a Sinhala cue contains
+ * foreign-script characters or broken vowel signs, returns a sanitized `dirtyFallback`
+ * so the caller can retry the cue first and only fall back to stripping if retries fail.
+ */
+export function partitionTranslatedCue(
+  rawText: string,
+  targetLang?: string
+): { clean?: string; dirtyFallback?: string } {
+  const trimmed = rawText?.trim() || ''
+  if (!trimmed) return {}
+  if (targetLang === 'si' && hasInvalidSinhalaScript(trimmed)) {
+    const fallback = sanitizeSinhalaScript(trimmed)
+    return fallback ? { dirtyFallback: fallback } : {}
+  }
+  const clean = cleanTranslationText(trimmed, targetLang)
+  return clean ? { clean } : {}
 }
 
 export function buildRequestSignal(abortSignal?: AbortSignal): AbortSignal {
@@ -99,7 +118,9 @@ export async function runTranslationBatches(
 }
 
 /** What one request to a provider gave back: the translated lines it parsed, or the HTTP error. */
-export type ProviderReply = { ok: true; lines: Record<number, string> } | { ok: false; status: number; detail: string }
+export type ProviderReply =
+  | { ok: true; lines: Record<number, string>; dirtyLines?: Record<number, string> }
+  | { ok: false; status: number; detail: string }
 
 /** The model in use and its fallbacks; shared by all batches of a run, so a model switch sticks. */
 export interface ModelChain {
@@ -133,6 +154,7 @@ export async function translateBatchWithRetries(
   }
   const fail = (detail: string) => new Error(`${opts.providerName} API: ${cleanApiError(detail)}`)
   const lineMap: Record<number, string> = {}
+  const fallbackMap: Record<number, string> = {}
   const missing = () => batch.cues.filter((c) => !lineMap[c.index])
   const maxRetries = AI_MODELS_CONFIG.MAX_RETRIES
   let lastErrDetail = ''
@@ -159,17 +181,27 @@ export async function translateBatchWithRetries(
           chain.current = model
           opts.onLog(`[AI TRANSLATION] Switched to model: ${model}`)
         }
+        let dirtyCount = 0
         for (const c of pending) {
           if (reply.lines[c.index]) {
             lineMap[c.index] = reply.lines[c.index]
             madeProgress = true
+          } else if (reply.dirtyLines?.[c.index]) {
+            fallbackMap[c.index] = reply.dirtyLines[c.index]
+            dirtyCount++
           }
         }
         const remaining = missing().length
         if (remaining > 0) {
-          lastErrDetail = `Model returned empty/incomplete cues (${remaining} missing)`
+          lastErrDetail = dirtyCount > 0
+            ? `Model returned mixed/invalid script characters (${dirtyCount} cue(s))`
+            : `Model returned empty/incomplete cues (${remaining} missing)`
           if (attempt < maxRetries) {
-            opts.onLog(`[AI TRANSLATION] Batch ${batch.batchIdx}: ${remaining} line(s) missing. Retrying only those lines...`)
+            opts.onLog(
+              dirtyCount > 0
+                ? `[AI TRANSLATION] Batch ${batch.batchIdx}: ${remaining} line(s) missing or had invalid characters. Retrying only those lines...`
+                : `[AI TRANSLATION] Batch ${batch.batchIdx}: ${remaining} line(s) missing. Retrying only those lines...`
+            )
           }
         }
         break
@@ -199,6 +231,12 @@ export async function translateBatchWithRetries(
         opts.onLog(`[AI TRANSLATION] Provider busy. Retrying in ${delayMs / 1000}s (attempt ${attempt + 1}/${maxRetries})...`)
       }
       await new Promise((resolve) => setTimeout(resolve, delayMs))
+    }
+  }
+
+  for (const c of batch.cues) {
+    if (!lineMap[c.index] && fallbackMap[c.index]) {
+      lineMap[c.index] = fallbackMap[c.index]
     }
   }
 

@@ -3,7 +3,7 @@ import * as fs from 'fs'
 import { join } from 'path'
 import { SrtCue } from '../srtTools'
 import {
-  cleanTranslationText,
+  partitionTranslatedCue,
   buildRequestSignal,
   splitIntoBatches,
   runTranslationBatches,
@@ -170,9 +170,22 @@ export async function resolveGeminiModel(apiKey: string, onLog: (msg: string) =>
   return candidates[0] || AI_MODELS_CONFIG.GEMINI_EMERGENCY_SEEDS[0]
 }
 
-function parseGeminiResponseItems(content: string, targetLang?: string): Record<number, string> {
-  const parsedMap: Record<number, string> = {}
+function parseGeminiResponseItems(
+  content: string,
+  targetLang?: string
+): { lines: Record<number, string>; dirtyLines: Record<number, string> } {
+  const lines: Record<number, string> = {}
+  const dirtyLines: Record<number, string> = {}
   let parsedItems: Array<{ index: number; text: string }> = []
+
+  const record = (idx: number, rawText: string) => {
+    const { clean, dirtyFallback } = partitionTranslatedCue(rawText, targetLang)
+    if (clean) {
+      lines[idx] = clean
+    } else if (dirtyFallback) {
+      dirtyLines[idx] = dirtyFallback
+    }
+  }
 
   try {
     parsedItems = JSON.parse(content)
@@ -190,27 +203,20 @@ function parseGeminiResponseItems(content: string, targetLang?: string): Record<
   if (Array.isArray(parsedItems) && parsedItems.length > 0) {
     for (const item of parsedItems) {
       if (typeof item.index === 'number' && typeof item.text === 'string') {
-        const cleaned = cleanTranslationText(item.text, targetLang)
-        if (cleaned.length > 0) {
-          parsedMap[item.index] = cleaned
-        }
+        record(item.index, item.text)
       }
     }
   } else {
-    const lines = content.split('\n').filter((l: string) => l.trim().length > 0)
-    for (const l of lines) {
+    const rawLines = content.split('\n').filter((l: string) => l.trim().length > 0)
+    for (const l of rawLines) {
       const m = l.match(/^\[?(\d+)\]?[:\s-]+(.*)$/)
       if (m) {
-        const idx = parseInt(m[1], 10)
-        const cleaned = cleanTranslationText(m[2], targetLang)
-        if (cleaned.length > 0) {
-          parsedMap[idx] = cleaned
-        }
+        record(parseInt(m[1], 10), m[2])
       }
     }
   }
 
-  return parsedMap
+  return { lines, dirtyLines }
 }
 
 export async function translateCuesWithGemini(
@@ -299,7 +305,8 @@ export async function translateCuesWithGemini(
     if (!response.ok) return { ok: false, status: response.status, detail }
     const data = await response.json()
     const content = data?.candidates?.[0]?.content?.parts?.[0]?.text || ''
-    return { ok: true, lines: parseGeminiResponseItems(content, options?.targetLang) }
+    const parsed = parseGeminiResponseItems(content, options?.targetLang)
+    return { ok: true, lines: parsed.lines, dirtyLines: parsed.dirtyLines }
   }
 
   const translateSingleBatch = (batchEntry: TranslationBatch): Promise<SrtCue[]> => {
