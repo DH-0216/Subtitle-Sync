@@ -270,16 +270,63 @@ export function cleanSdhFromCues(cues: SrtCue[]): SrtCue[] {
   }))
 }
 
+const SINHALA_LEADING_DEP_RE = /(^|[\s"'(\[{«“‘.,!?;:—–-])[\u0D82\u0D83\u0DCA-\u0DDF\u0DF2\u0DF3]+/
+const SINHALA_ARCHAIC_RE = /[\u0D8E-\u0D90\u0DF2-\u0DF4]/
+const SINHALA_BAD_HALANT_COMBO_RE = /\u0DCA[\u0DCA\u0DCF-\u0DDF\u0DF2\u0DF3]/
+const SINHALA_DECOMPOSED_VOWELS_RE = /\u0DD9\u0DCF|\u0DD9\u0DCA|\u0DD9\u0DDF|\u0DDC\u0DCA/g
+const SINHALA_STACKED_VOWEL_SIGN_RE = /[\u0DCF-\u0DDF]{2,}/
+
+function isDisallowedSinhalaLineChar(ch: string): boolean {
+  return /[\p{L}\p{M}]/u.test(ch) && !/[\p{Script=Sinhala}\p{Script=Latin}]/u.test(ch)
+}
+
 /**
- * Cleans accidental rogue foreign Unicode scripts (Arabic, Persian, Devanagari/Hindi,
- * Telugu, Tamil, Malayalam, Bengali, etc.) that small or hallucinating models occasionally emit.
- * Sinhala Unicode range (\u0D80-\u0DFF) and ASCII/Latin punctuation are strictly preserved.
+ * Returns true when a Sinhala subtitle line contains foreign-script characters
+ * (e.g. Georgian, Hebrew, Cyrillic, Greek, Khmer, Arabic, Indic) or broken/orphaned
+ * Sinhala vowel signs that render as unknown glyphs in video players.
+ */
+export function hasInvalidSinhalaScript(text: string): boolean {
+  if (!text) return false
+  for (const ch of text) {
+    if (isDisallowedSinhalaLineChar(ch)) return true
+  }
+  if (
+    SINHALA_LEADING_DEP_RE.test(text) ||
+    SINHALA_ARCHAIC_RE.test(text) ||
+    SINHALA_BAD_HALANT_COMBO_RE.test(text)
+  ) {
+    return true
+  }
+  const normalized = text.replace(SINHALA_DECOMPOSED_VOWELS_RE, '')
+  return SINHALA_STACKED_VOWEL_SIGN_RE.test(normalized)
+}
+
+/**
+ * Cleans accidental rogue foreign Unicode scripts (Georgian, Hebrew, Cyrillic, Greek,
+ * Khmer, Ethiopic, Thaana, Arabic, Devanagari, Telugu, Tamil, etc.) and orphaned
+ * Sinhala vowel signs that models occasionally emit.
+ * Sinhala Unicode range (\u0D80-\u0DFF), ZWJ/ZWNJ, and ASCII/Latin punctuation are preserved.
  */
 export function sanitizeSinhalaScript(text: string): string {
-  // Strip Arabic / Persian: \u0600-\u06FF, \u0750-\u077F
-  let cleaned = text.replace(/[\u0600-\u06FF\u0750-\u077F]/g, '')
-  // Strip non-Sinhala Indic scripts (Devanagari \u0900 through Malayalam \u0D7F)
-  cleaned = cleaned.replace(/[\u0900-\u0D7F]/g, '')
+  const trimmedStart = text.trimStart()
+  const hadLeadingForeign = trimmedStart.length > 0 && isDisallowedSinhalaLineChar(trimmedStart[0])
+  let cleaned = ''
+  for (const ch of text) {
+    if (!isDisallowedSinhalaLineChar(ch)) {
+      cleaned += ch
+    }
+  }
+  // Remove archaic Sinhala signs that commonly render as missing-glyph boxes in players
+  cleaned = cleaned.replace(/[\u0D8E-\u0D90\u0DF2-\u0DF4]/g, '')
+  // Strip orphaned leading dependent signs / virama with no preceding consonant
+  cleaned = cleaned.replace(new RegExp(SINHALA_LEADING_DEP_RE.source, 'g'), '$1')
+  // Strip invalid halant + vowel-sign collisions (keep only valid first virama)
+  cleaned = cleaned.replace(/\u0DCA([\u0DCA\u0DCF-\u0DDF])+/g, '\u0DCA')
+  // Collapse duplicate identical dependent vowel signs (e.g. "ණුු" -> "ණු")
+  cleaned = cleaned.replace(/([\u0DCF-\u0DDF])\1+/g, '$1')
+  if (hadLeadingForeign) {
+    cleaned = cleaned.replace(/^[!?,;:\s]+/, '')
+  }
   return cleaned.replace(/[ \t]{2,}/g, ' ').trim()
 }
 
